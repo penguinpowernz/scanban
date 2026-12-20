@@ -1,15 +1,13 @@
-# Setup iptables tripwires so scanban can catch worms probing specific ports
-# (e.g. EternalBlue on 445, telnet on 23). Add the LOG rules first:
+# Tripwires catch worms probing specific ports (e.g. EternalBlue on 445,
+# telnet on 23). Add iptables LOG rules first:
 #
-#   iptables -A INPUT -i tun0 -p tcp --dport 445 -j LOG --log-prefix "tripwire "
-#   iptables -A INPUT -i tun0 -p tcp --dport 138 -j LOG --log-prefix "tripwire "
+#   iptables -A INPUT -i eth0 -p tcp --dport 445 -j LOG --log-prefix "tripwire "
+#   iptables -A INPUT -i eth0 -p tcp --dport 23 -j LOG --log-prefix "tripwire "
+#
+# then enable this scan. The preset watches /var/log/kern.log for "tripwire "
+# and bans the address after SRC=.
 
-[rules.tripwire]
-# Ban any IP that hits a tripwire port. Narrow to specific ports by replacing
-# the pattern below with e.g. "tripwire .* DPT=445 ".
-patterns = ["tripwire "]
-ip_regex = 'SRC=(\d+\.\d+\.\d+\.\d+)'
-
-[[files]]
-path = "/var/log/kern.log"
-rules = ["tripwire"]
+[scans.tripwire]
+enabled = false
+preset  = "tripwire"
+#ban_for = "7d"

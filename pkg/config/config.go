@@ -1,289 +1,455 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 )
 
-func New() *Config {
-	cfg := new(Config)
-	cfg.DoBans = true
-	cfg.DoUnbans = true
-	cfg.UnbanList = "/var/lib/unscanban.toml"
-	cfg.Include = "/etc/scanban.d"
-	cfg.Rules = make(map[string]*RuleConfig)
-	cfg.Actions = make(map[string]string)
-	return cfg
+// Built-in defaults, used when the config doesn't set a value.
+const (
+	DefaultInclude   = "/etc/scanban.d"
+	DefaultUnbanList = "/var/lib/scanban/unbanlist.toml"
+	DefaultAction    = "ipset"
+)
+
+var (
+	DefaultBanFor  = MustDuration("24h")
+	DefaultWithin  = MustDuration("10m")
+	DefaultMaxHits = 1
+)
+
+// Config is the whole config file, plus any drop-ins merged into it.
+type Config struct {
+	Defaults Defaults                 `toml:"defaults"`
+	Actions  map[string]*ActionConfig `toml:"actions"`
+	Scans    map[string]*ScanConfig   `toml:"scans"`
+	Daemon   Daemon                   `toml:"daemon"`
+
+	// Compiled holds the enabled scans with all inheritance resolved, sorted
+	// by name. It is filled in by Compile.
+	Compiled []*Scan `toml:"-"`
 }
 
+// Defaults are inherited by every scan.
+type Defaults struct {
+	BanFor  Duration   `toml:"ban_for,omitempty"`
+	MaxHits int        `toml:"max_hits,omitzero"`
+	Within  Duration   `toml:"within,omitempty"`
+	Action  StringList `toml:"action,omitempty"`
+	Ignore  []string   `toml:"ignore,omitempty"`
+}
+
+// ActionConfig is a pair of shell commands. Placeholders {ip}, {scan},
+// {ban_for} and {source} are replaced before the command runs.
+type ActionConfig struct {
+	Ban   string `toml:"ban"`
+	Unban string `toml:"unban,omitempty"`
+	Setup string `toml:"setup,omitempty"` // runs once at startup
+}
+
+// ScanConfig describes what to watch, what to look for, and what to do.
+type ScanConfig struct {
+	Enabled  *bool      `toml:"enabled,omitempty"`
+	Preset   string     `toml:"preset,omitempty"`
+	Desc     string     `toml:"desc,omitempty"`
+	Watch    []string   `toml:"watch,omitempty"`
+	Match    []string   `toml:"match,omitempty"`
+	Contains []string   `toml:"contains,omitempty"`
+	IPAfter  string     `toml:"ip_after,omitempty"`
+	BanFor   Duration   `toml:"ban_for,omitempty"`
+	MaxHits  int        `toml:"max_hits,omitzero"`
+	Within   Duration   `toml:"within,omitempty"`
+	Action   StringList `toml:"action,omitempty"`
+	Ignore   []string   `toml:"ignore,omitempty"` // added to defaults.ignore
+}
+
+// Daemon holds runtime settings.
+type Daemon struct {
+	Include   string `toml:"include,omitempty"`
+	UnbanList string `toml:"unban_list,omitempty"`
+	DryRun    bool   `toml:"dry_run,omitempty"`
+	Verbose   bool   `toml:"verbose,omitempty"`
+	DoBans    *bool  `toml:"do_bans,omitempty"`
+	DoUnbans  *bool  `toml:"do_unbans,omitempty"`
+}
+
+// Bans reports whether ban actions should run (default true).
+func (d Daemon) Bans() bool { return d.DoBans == nil || *d.DoBans }
+
+// Unbans reports whether scheduled unbans should run (default true).
+func (d Daemon) Unbans() bool { return d.DoUnbans == nil || *d.DoUnbans }
+
+// Scan is a fully resolved scan, ready to be turned into rules.
+type Scan struct {
+	Name     string
+	Desc     string
+	Watch    []string
+	Match    []string // regexes, may contain <ip>
+	Contains []string // plain substrings, may contain <ip>
+	IPAfter  string
+	BanFor   Duration
+	MaxHits  int
+	Within   Duration
+	Actions  []string
+	Ignore   []string
+}
+
+func New() *Config {
+	return &Config{
+		Actions: make(map[string]*ActionConfig),
+		Scans:   make(map[string]*ScanConfig),
+	}
+}
+
+// LoadFile reads a config file without compiling it, so drop-ins can be
+// merged in first.
 func LoadFile(fn string) (*Config, error) {
 	data, err := os.ReadFile(fn)
 	if err != nil {
 		return nil, err
 	}
-	var cfg = New()
-	if _, err := toml.Decode(string(data), &cfg); err != nil {
-		return nil, err
+	cfg, err := decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", fn, err)
 	}
-	cfg.Compile()
 	return cfg, nil
 }
 
+// Decode parses and compiles a config.
 func Decode(data []byte) (*Config, error) {
-	cfg := New()
-	if _, err := toml.Decode(string(data), &cfg); err != nil {
+	cfg, err := decode(data)
+	if err != nil {
 		return nil, err
 	}
-	cfg.Compile()
+	return cfg, cfg.Compile()
+}
+
+// v3Keys are top level keys from the old config format.
+var v3Keys = map[string]bool{
+	"rules": true, "files": true, "whitelist": true, "bantime": true,
+	"threshold": true, "ip_regex": true, "unban_action": true, "action": true,
+	"dry_run": true, "verbose": true, "do_bans": true, "do_unbans": true,
+	"unban_list": true, "include": true,
+}
+
+const v3Help = "this looks like the old v3 config format; see /usr/share/scanban/etc/scanban.toml for the new format"
+
+func decode(data []byte) (*Config, error) {
+	// check for the old format first, since its keys don't fit the new types
+	var raw map[string]interface{}
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		return nil, err
+	}
+	var old []string
+	for k := range raw {
+		if v3Keys[k] {
+			old = append(old, k)
+		}
+	}
+	if actions, ok := raw["actions"].(map[string]interface{}); ok {
+		for k, v := range actions {
+			if _, isString := v.(string); isString {
+				old = append(old, "actions."+k)
+			}
+		}
+	}
+	if len(old) > 0 {
+		sort.Strings(old)
+		return nil, fmt.Errorf("unknown config keys: %s; %s", strings.Join(old, ", "), v3Help)
+	}
+
+	cfg := New()
+	md, err := toml.Decode(string(data), cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		var keys []string
+		for _, k := range undecoded {
+			keys = append(keys, k.String())
+		}
+		return nil, fmt.Errorf("unknown config keys: %s", strings.Join(keys, ", "))
+	}
+
+	if cfg.Actions == nil {
+		cfg.Actions = make(map[string]*ActionConfig)
+	}
+	if cfg.Scans == nil {
+		cfg.Scans = make(map[string]*ScanConfig)
+	}
 	return cfg, nil
 }
 
-type Config struct {
-	Whitelist   []string          `toml:"whitelist"`
-	Actions     map[string]string `toml:"actions"`
-	Files       []*FileConfig     `toml:"files"`
-	Bantime     int               `toml:"bantime"`
-	IpRegex     string            `toml:"ip_regex"`
-	UnbanAction string            `toml:"unban_action"`
-	Action      string            `toml:"action"`
-	Threshold   int               `toml:"threshold"`
-	Rules       map[string]*RuleConfig `toml:"rules"`
-
-	DryRun    bool   `toml:"dry_run"`
-	Verbose   bool   `toml:"verbose"`
-	DoBans    bool   `toml:"do_bans"`
-	DoUnbans  bool   `toml:"do_unbans"`
-	UnbanList string `toml:"unban_list"`
-
-	Include string `toml:"include"`
-}
-
-// FileConfig represents a single log source with its own rules and settings.
-// Settings left at zero/empty inherit from the global Config defaults.
-type FileConfig struct {
-	Path        string   `toml:"path"`
-	IpRegex     string   `toml:"ip_regex,omitempty"`
-	Action      string   `toml:"action,omitempty"`
-	UnbanAction string   `toml:"unban_action,omitempty"`
-	Bantime     int      `toml:"bantime,omitempty"`
-	Threshold   int      `toml:"threshold,omitempty"`
-	Rules       []string `toml:"rules"` // names referencing [rules.name] entries
-
-	// CompiledRules is populated by Compile() — not parsed from TOML.
-	CompiledRules []*RuleConfig `toml:"-"`
-}
-
-// Compile resolves rule name references and applies three-tier inheritance:
-// global defaults → file-level overrides → per-rule overrides.
-func (f *FileConfig) Compile(cfg *Config) error {
-	// Apply global defaults to file-level fields
-	if f.IpRegex == "" {
-		f.IpRegex = cfg.IpRegex
-	}
-	if f.Action == "" {
-		f.Action = cfg.Action
-	}
-	if f.UnbanAction == "" {
-		f.UnbanAction = cfg.UnbanAction
-	}
-	if f.Bantime == 0 {
-		f.Bantime = cfg.Bantime
-	}
-	if f.Threshold == 0 {
-		f.Threshold = cfg.Threshold
-	}
-
-	// Resolve named rules
-	for _, name := range f.Rules {
-		rc, ok := cfg.Rules[name]
-		if !ok {
-			return fmt.Errorf("file %q references unknown rule %q", f.Path, name)
-		}
-		// Clone the rule config so per-file inheritance doesn't mutate the global map
-		compiled := *rc
-		// Apply file-level settings as fallback for unset rule fields
-		if compiled.IpRegex == "" {
-			compiled.IpRegex = f.IpRegex
-		}
-		if compiled.Action == "" {
-			compiled.Action = f.Action
-		}
-		if compiled.UnbanAction == "" {
-			compiled.UnbanAction = f.UnbanAction
-		}
-		if compiled.Bantime == 0 {
-			compiled.Bantime = f.Bantime
-		}
-		if compiled.Threshold == 0 {
-			compiled.Threshold = f.Threshold
-		}
-		// Normalise single pattern into patterns slice
-		if compiled.Pattern != "" {
-			compiled.Patterns = append(compiled.Patterns, compiled.Pattern)
-		}
-		f.CompiledRules = append(f.CompiledRules, &compiled)
-	}
-
-	return nil
-}
-
-func (c *Config) Validate() error {
-	return nil
-}
-
+// Encode writes the config as TOML. Once compiled, the enabled scans are
+// written fully resolved, with presets and defaults applied, and disabled
+// scans are left out.
 func (c *Config) Encode(w io.Writer) error {
-	return toml.NewEncoder(w).Encode(c)
-}
-
-func (c *Config) Compile() {
-	// First compile named rules against global defaults so their own
-	// unset fields are filled in before FileConfig.Compile clones them.
-	for _, rule := range c.Rules {
-		rule.compileGlobals(c)
+	if c.Compiled == nil {
+		return toml.NewEncoder(w).Encode(c)
 	}
-	for _, f := range c.Files {
-		if err := f.Compile(c); err != nil {
-			log.Println("WARNING:", err)
+
+	out := *c
+	out.Scans = make(map[string]*ScanConfig, len(c.Compiled))
+	for _, s := range c.Compiled {
+		out.Scans[s.Name] = &ScanConfig{
+			Desc:     s.Desc,
+			Watch:    s.Watch,
+			Match:    s.Match,
+			Contains: s.Contains,
+			IPAfter:  s.IPAfter,
+			BanFor:   s.BanFor,
+			MaxHits:  s.MaxHits,
+			Within:   s.Within,
+			Action:   s.Actions,
+			Ignore:   s.Ignore,
 		}
 	}
+	return toml.NewEncoder(w).Encode(out)
 }
 
-// MergeDropin reads all files in the given directory and merges each of them into the config
-func (c *Config) MergeDropin(dir string) {
-	if dir != "" {
-		filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if err := c.MergeFile(path); err != nil {
-				log.Println("failed to merge", path, err)
-				return nil
-			}
-			log.Println("merged", path)
-			return nil
-		})
-
-		// Deduplicate files by path
-		seen := make(map[string]bool)
-		unique := make([]*FileConfig, 0, len(c.Files))
-		for _, f := range c.Files {
-			if !seen[f.Path] {
-				seen[f.Path] = true
-				unique = append(unique, f)
-			}
-		}
-		c.Files = unique
+// MergeDropin merges every .toml file in dir into the config, in name order.
+// A missing directory is not an error.
+func (c *Config) MergeDropin(dir string) error {
+	if dir == "" {
+		return nil
 	}
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	var files []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(path, ".toml") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Strings(files)
+
+	for _, fn := range files {
+		c2, err := LoadFile(fn)
+		if err != nil {
+			return err
+		}
+		if c2.Defaults.BanFor.Set || c2.Defaults.Within.Set || c2.Defaults.MaxHits != 0 || len(c2.Defaults.Action) > 0 || c2.Daemon != (Daemon{}) {
+			log.Printf("WARNING: %s: only [actions], [scans] and defaults.ignore are read from drop-ins", fn)
+		}
+		c.Merge(c2)
+		log.Println("merged", fn)
+	}
+	return nil
 }
 
-// Merge merges the given config into the current one
+// Merge adds the actions, scans and ignore list from cfg. Actions and scans
+// with the same name replace the existing ones.
 func (c *Config) Merge(cfg *Config) {
 	if cfg == nil {
 		return
 	}
-	c.Whitelist = append(c.Whitelist, cfg.Whitelist...)
+	c.Defaults.Ignore = append(c.Defaults.Ignore, cfg.Defaults.Ignore...)
 	for k, v := range cfg.Actions {
 		c.Actions[k] = v
 	}
-	c.Files = append(c.Files, cfg.Files...)
-	for k, v := range cfg.Rules {
-		c.Rules[k] = v
+	for k, v := range cfg.Scans {
+		c.Scans[k] = v
 	}
 }
 
-// MergeFile reads the given file and merges it into the config
-func (c *Config) MergeFile(filename string) error {
-	if !strings.HasSuffix(filename, ".toml") {
-		return nil
+var validName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// Compile applies built-in defaults, presets and inheritance, and checks the
+// config for mistakes. All problems are reported together.
+func (c *Config) Compile() error {
+	var errs []error
+	fail := func(format string, args ...interface{}) {
+		errs = append(errs, fmt.Errorf(format, args...))
 	}
 
-	c2, err := LoadFile(filename)
-	if err != nil {
-		return err
+	d := c.Defaults
+	if !d.BanFor.Set {
+		d.BanFor = DefaultBanFor
 	}
-
-	c.Merge(c2)
-	return nil
-}
-
-// RuleConfig is the config for a specific named rule
-type RuleConfig struct {
-	IpRegex     string `toml:"ip_regex,omitempty"`
-	Action      string `toml:"action,omitempty"`
-	Pattern     string `toml:"pattern,omitempty"`
-	Desc        string `toml:"desc,omitempty"`
-	Threshold   int    `toml:"threshold,omitempty"`
-	Bantime     int    `toml:"bantime,omitempty"`
-	UnbanAction string `toml:"unban_action,omitempty"`
-
-	Patterns []string `toml:"patterns,omitempty"`
-}
-
-// compileGlobals fills in unset rule fields from global config defaults.
-// Called before FileConfig.Compile so clones already have global defaults.
-func (r *RuleConfig) compileGlobals(cfg *Config) {
-	if r.IpRegex == "" {
-		r.IpRegex = cfg.IpRegex
+	if !d.Within.Set {
+		d.Within = DefaultWithin
 	}
-	if r.Action == "" {
-		r.Action = cfg.Action
+	if d.MaxHits == 0 {
+		d.MaxHits = DefaultMaxHits
 	}
-	if r.Bantime == 0 {
-		r.Bantime = cfg.Bantime
+	if len(d.Action) == 0 {
+		d.Action = StringList{DefaultAction}
 	}
-	if r.UnbanAction == "" {
-		r.UnbanAction = cfg.UnbanAction
+	if d.MaxHits < 0 {
+		fail("defaults: max_hits must be 1 or more")
 	}
-	if r.Threshold == 0 {
-		r.Threshold = cfg.Threshold
-	}
-}
-
-// String returns a human-readable label for the rule.
-// Priority: desc > pattern > first pattern from patterns > "unnamed_rule"
-func (r *RuleConfig) String() string {
-	if r.Desc != "" {
-		return sanitizeLabel(r.Desc)
-	}
-	if r.Pattern != "" {
-		return sanitizeLabel(truncate(r.Pattern, 50))
-	}
-	if len(r.Patterns) > 0 {
-		return sanitizeLabel(truncate(r.Patterns[0], 50))
-	}
-	return "unnamed_rule"
-}
-
-// sanitizeLabel converts a string into a safe metric label
-func sanitizeLabel(s string) string {
-	var result strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			result.WriteRune(r)
-		} else if r == ' ' || r == '-' {
-			result.WriteRune('_')
+	for _, ip := range d.Ignore {
+		if !validIgnore(ip) {
+			fail("defaults: ignore entry %q is not an IP address or CIDR range", ip)
 		}
 	}
-	label := result.String()
-	for strings.Contains(label, "__") {
-		label = strings.ReplaceAll(label, "__", "_")
+
+	for name, a := range c.Actions {
+		if !validName.MatchString(name) {
+			fail("action %q: names may only contain letters, numbers, - and _", name)
+		}
+		if a.Ban == "" {
+			fail("action %q: missing ban command", name)
+		}
 	}
-	return strings.Trim(label, "_")
+
+	names := make([]string, 0, len(c.Scans))
+	for name := range c.Scans {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	c.Compiled = nil
+	for _, name := range names {
+		sc := c.Scans[name]
+		if sc.Enabled != nil && !*sc.Enabled {
+			continue
+		}
+		s, scanErrs := compileScan(name, sc, d, c.Actions)
+		errs = append(errs, scanErrs...)
+		if s != nil {
+			c.Compiled = append(c.Compiled, s)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
-// truncate truncates a string to maxLen characters
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
+func compileScan(name string, sc *ScanConfig, d Defaults, actions map[string]*ActionConfig) (*Scan, []error) {
+	var errs []error
+	fail := func(format string, args ...interface{}) {
+		errs = append(errs, fmt.Errorf("scan %q: "+format, append([]interface{}{name}, args...)...))
 	}
-	return s[:maxLen]
+
+	if !validName.MatchString(name) {
+		fail("names may only contain letters, numbers, - and _")
+	}
+
+	s := &Scan{
+		Name:     name,
+		Desc:     sc.Desc,
+		Watch:    sc.Watch,
+		Match:    sc.Match,
+		Contains: sc.Contains,
+		IPAfter:  sc.IPAfter,
+		BanFor:   sc.BanFor,
+		MaxHits:  sc.MaxHits,
+		Within:   sc.Within,
+		Actions:  sc.Action,
+		Ignore:   append(append([]string{}, d.Ignore...), sc.Ignore...),
+	}
+
+	if sc.Preset != "" {
+		p, ok := Presets[sc.Preset]
+		if !ok {
+			fail("unknown preset %q (available: %s)", sc.Preset, strings.Join(PresetNames(), ", "))
+		} else {
+			if s.Desc == "" {
+				s.Desc = p.Desc
+			}
+			if len(s.Watch) == 0 {
+				s.Watch = p.Watch
+			}
+			// patterns come from the preset only if the scan sets none of its own
+			if len(s.Match) == 0 && len(s.Contains) == 0 {
+				s.Match = p.Match
+				s.Contains = p.Contains
+				if s.IPAfter == "" {
+					s.IPAfter = p.IPAfter
+				}
+			}
+			if s.MaxHits == 0 {
+				s.MaxHits = p.MaxHits
+			}
+			if !s.Within.Set {
+				s.Within = p.Within
+			}
+		}
+	}
+
+	if !s.BanFor.Set {
+		s.BanFor = d.BanFor
+	}
+	if !s.Within.Set {
+		s.Within = d.Within
+	}
+	if s.MaxHits == 0 {
+		s.MaxHits = d.MaxHits
+	}
+	if len(s.Actions) == 0 {
+		s.Actions = d.Action
+	}
+
+	if s.MaxHits < 0 {
+		fail("max_hits must be 1 or more")
+	}
+	if len(s.Watch) == 0 {
+		fail("nothing to watch; add watch = [\"/path/to/log\"] or a preset")
+	}
+	if len(s.Match) == 0 && len(s.Contains) == 0 {
+		fail("nothing to look for; add match = [...] or contains = [...]")
+	}
+	for _, ptn := range s.Match {
+		if _, err := regexp.Compile(strings.ReplaceAll(ptn, "<ip>", "x")); err != nil {
+			fail("bad match pattern %q: %s", ptn, err)
+		}
+		if strings.Count(ptn, "<ip>") > 1 {
+			fail("match pattern %q uses <ip> more than once", ptn)
+		}
+	}
+	for _, a := range s.Actions {
+		if _, ok := actions[a]; !ok {
+			fail("unknown action %q", a)
+		}
+	}
+	for _, ip := range sc.Ignore {
+		if !validIgnore(ip) {
+			fail("ignore entry %q is not an IP address or CIDR range", ip)
+		}
+	}
+
+	return s, errs
+}
+
+func validIgnore(s string) bool {
+	if strings.Contains(s, "/") {
+		_, _, err := net.ParseCIDR(s)
+		return err == nil
+	}
+	return net.ParseIP(s) != nil
+}
+
+// Sources groups the compiled scans by the log source they watch, so each
+// source is only tailed once even when several scans watch it.
+func (c *Config) Sources() (paths []string, scans map[string][]*Scan) {
+	scans = make(map[string][]*Scan)
+	for _, s := range c.Compiled {
+		for _, w := range s.Watch {
+			if _, ok := scans[w]; !ok {
+				paths = append(paths, w)
+			}
+			scans[w] = append(scans[w], s)
+		}
+	}
+	return paths, scans
 }

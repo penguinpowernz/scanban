@@ -1,3 +1,7 @@
-This is the drop in directory.  Any files ending with .toml will be merged into the main config.
+This is the drop-in directory. Any files ending in .toml are merged into the
+main config, in name order. Drop-ins can add [actions.*] and [scans.*] blocks
+and extend defaults.ignore. A scan with the same name as an earlier one
+replaces it.
 
-This allows you to easily configure different scanban rules per system.
+To disable a file without deleting it, rename it to end in .toml.disabled,
+or run scanban-tui as root to toggle files on and off.

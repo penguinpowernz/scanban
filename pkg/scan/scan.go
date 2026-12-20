@@ -4,20 +4,20 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/penguinpowernz/scanban/pkg/config"
 )
 
-func BuildScanners(files []*config.FileConfig, dryRun bool, engineFor func(*config.FileConfig) Handler) Scanners {
+// BuildScanners creates one scanner per log source. Sources that can't be
+// opened are logged and skipped.
+func BuildScanners(sources []string, dryRun bool, engineFor func(source string) Handler) Scanners {
 	s := &Scanners{}
-	for _, fc := range files {
-		t, err := NewTailerFromFileConfig(fc.Path)
+	for _, src := range sources {
+		t, err := NewTailerFromFileConfig(src)
 		if err != nil {
 			continue
 		}
 		*s = append(*s, &Scanner{
-			Filename: fc.Path,
-			engine:   engineFor(fc),
+			Filename: src,
+			engine:   engineFor(src),
 			tail:     t.Tail,
 			dryRun:   dryRun,
 		})

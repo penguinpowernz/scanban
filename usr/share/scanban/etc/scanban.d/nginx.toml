@@ -1,0 +1,7 @@
+# Ban IPs that request exploit paths (.php, wp-admin, .env, .git, ...) from
+# nginx. Only enable this if your site doesn't serve any of those paths.
+
+[scans.nginx-badbots]
+enabled = false
+preset  = "nginx-badbots"
+#watch  = ["/var/log/nginx/access.log"]

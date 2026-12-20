@@ -1,245 +1,253 @@
 package config
 
 import (
-	"regexp"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
 )
 
-func TestDropIn(t *testing.T) {
-	cfg := &Config{Rules: make(map[string]*RuleConfig), Actions: make(map[string]string)}
-	_, err := toml.Decode(cfgData, cfg)
-	assert.Nil(t, err)
+var cfgData = `
+[defaults]
+ban_for  = "12h"
+max_hits = 2
+within   = "5m"
+action   = "ipset"
+ignore   = ["127.0.0.1", "192.168.1.0/24"]
 
-	assert.Len(t, cfg.Files, 3)
+[actions.ipset]
+setup = "ipset create -exist scanban hash:ip"
+ban   = "ipset add scanban {ip}"
+unban = "ipset del scanban {ip}"
 
-	cfg2 := &Config{Rules: make(map[string]*RuleConfig), Actions: make(map[string]string)}
-	_, err = toml.Decode(cfgData2, &cfg2)
-	assert.Nil(t, err)
+[actions.slack]
+ban = "slackalert {ip}"
 
-	cfg.Merge(cfg2)
-	assert.Len(t, cfg.Files, 4)
-}
+[scans.sshd]
+preset   = "sshd"
+max_hits = 5
 
-func TestFullConfigV2(t *testing.T) {
-	cfg, err := Decode([]byte(cfgData))
-	assert.Nil(t, err)
+[scans.wp]
+watch   = ["/var/log/nginx/access.log", "docker://web"]
+match   = ['GET /wp-admin.* from <ip>']
+ban_for = "7d"
+action  = ["ipset", "slack"]
+ignore  = ["10.0.0.0/8"]
 
-	assert.Len(t, cfg.Files, 3)
-	assert.Equal(t, "/var/log/syslog", cfg.Files[0].Path)
-	assert.Equal(t, "/var/log/auth.log", cfg.Files[1].Path)
-	assert.Equal(t, "/var/log/ufw.log", cfg.Files[2].Path)
+[scans.tripwire]
+watch    = ["/var/log/kern.log"]
+contains = ["tripwire "]
+ip_after = "SRC="
+ban_for  = "forever"
+within   = "forever"
 
-	assert.Len(t, cfg.Actions, 5)
-	assert.Contains(t, cfg.Actions, "ipsetunblock")
-	assert.Contains(t, cfg.Actions, "ipsetblock")
-
-	assert.Len(t, cfg.Whitelist, 2)
-	assert.Contains(t, cfg.Whitelist, "127.0.0.1")
-	assert.Contains(t, cfg.Whitelist, "192.168.1.0/24")
-
-	assert.Equal(t, cfg.Bantime, 24)
-	assert.Equal(t, cfg.IpRegex, `(\d+\.\d+\.\d+\.\d+)`)
-	assert.Equal(t, cfg.Action, "ipsetblock")
-	assert.Equal(t, cfg.UnbanAction, "ipsetunblock")
-}
-
-func TestRuleCompile(t *testing.T) {
-	cfg, err := Decode([]byte(cfgData))
-	assert.Nil(t, err)
-
-	assert.Equal(t, cfg.Bantime, 24)
-	assert.Equal(t, cfg.IpRegex, `(\d+\.\d+\.\d+\.\d+)`)
-	assert.Equal(t, cfg.Action, "ipsetblock")
-	assert.Equal(t, cfg.UnbanAction, "ipsetunblock")
-
-	// firewall file: one rule (ufw_block) with custom ip_regex
-	fwFile := cfg.Files[2] // /var/log/ufw.log
-	assert.Len(t, fwFile.CompiledRules, 1)
-	ufw := fwFile.CompiledRules[0]
-	assert.Len(t, ufw.Patterns, 1)
-	assert.Contains(t, ufw.Patterns, `IN=\w+ .*DPT=143`)
-	assert.Equal(t, ` SRC=(\d+\.\d+\.\d+\.\d+) `, ufw.IpRegex)
-	assert.Equal(t, 3, ufw.Threshold)
-	assert.Equal(t, 24, ufw.Bantime)
-	assert.Equal(t, "ipsetblock", ufw.Action)
-	assert.Equal(t, "ipsetunblock", ufw.UnbanAction)
-
-	// auth file: one rule (wp_scan) with overridden action and bantime
-	authFile := cfg.Files[1] // /var/log/auth.log
-	assert.Len(t, authFile.CompiledRules, 1)
-	wp := authFile.CompiledRules[0]
-	assert.Len(t, wp.Patterns, 2)
-	assert.Contains(t, wp.Patterns, "wp-admin")
-	assert.Contains(t, wp.Patterns, "phpMyAdmin")
-	assert.Equal(t, `(\d+\.\d+\.\d+\.\d+)`, wp.IpRegex)
-	assert.Equal(t, 10, wp.Threshold)
-	assert.Equal(t, 12, wp.Bantime)
-	assert.Equal(t, "blockit", wp.Action)
-	assert.Equal(t, "unblockit", wp.UnbanAction)
-}
-
-func TestRuleIPRegex(t *testing.T) {
-	cfg, err := Decode([]byte(cfgData))
-	assert.Nil(t, err)
-
-	// ufw_block rule has the custom SRC= ip_regex
-	fwFile := cfg.Files[2]
-	r := fwFile.CompiledRules[0]
-	re := regexp.MustCompile(r.IpRegex)
-
-	matches := re.FindAllStringSubmatch(" SRC=89.0.142.86 ", -1)
-	assert.Equal(t, ` SRC=(\d+\.\d+\.\d+\.\d+) `, re.String())
-	assert.Equal(t, 1, len(matches))
-	assert.Equal(t, "89.0.142.86", matches[0][1])
-}
-
-func TestLoadActions(t *testing.T) {
-	cfg, err := Decode([]byte(cfgData2))
-	assert.Nil(t, err)
-	assert.Len(t, cfg.Actions, 2)
-	assert.Contains(t, cfg.Actions, "httpblock")
-	assert.Contains(t, cfg.Actions, "httpunblock")
-}
-
-func TestRulePtnRegex(t *testing.T) {
-	cfg, err := Decode([]byte(cfgData))
-	assert.Nil(t, err)
-
-	fwFile := cfg.Files[2]
-	r := fwFile.CompiledRules[0]
-	re := regexp.MustCompile(r.Patterns[0])
-
-	line := "[UFW BLOCK] IN=br0 OUT=tun0 SRC=172.31.1.201 DST=172.31.0.1 LEN=60 TOS=0x00 PREC=0x00 TTL=64 ID=38993 DF PROTO=TCP SPT=59772 DPT=143 WINDOW=64240 RES=0x00 SYN URGP=0"
-	matches := re.MatchString(line)
-	assert.Equal(t, `IN=\w+ .*DPT=143`, re.String())
-	assert.True(t, matches)
-}
-
-func TestRuleConfigString(t *testing.T) {
-	tests := []struct {
-		name string
-		rule *RuleConfig
-		want string
-	}{
-		{
-			name: "uses desc if provided",
-			rule: &RuleConfig{Desc: "SSH Bruteforce Attack"},
-			want: "ssh_bruteforce_attack",
-		},
-		{
-			name: "uses pattern if no desc",
-			rule: &RuleConfig{Pattern: "Failed password for"},
-			want: "failed_password_for",
-		},
-		{
-			name: "uses first pattern from patterns if no desc or pattern",
-			rule: &RuleConfig{Patterns: []string{"wp-admin", "phpMyAdmin"}},
-			want: "wp_admin",
-		},
-		{
-			name: "returns unnamed_rule if nothing provided",
-			rule: &RuleConfig{},
-			want: "unnamed_rule",
-		},
-		{
-			name: "sanitizes special characters",
-			rule: &RuleConfig{Desc: "Test-Rule_With/Special\\Chars!"},
-			want: "test_rulewithspecialchars",
-		},
-		{
-			name: "handles regex patterns",
-			rule: &RuleConfig{Pattern: "sshd.*Invalid user \\w+ from"},
-			want: "sshdinvalid_user_w_from",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := tt.rule.String()
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
-func TestMergeRules(t *testing.T) {
-	cfg, err := Decode([]byte(cfgData))
-	assert.Nil(t, err)
-	assert.Len(t, cfg.Rules, 2)
-
-	cfg2, err := Decode([]byte(cfgData2))
-	assert.Nil(t, err)
-	assert.Len(t, cfg2.Rules, 1)
-
-	cfg.Merge(cfg2)
-	assert.Len(t, cfg.Rules, 3)
-	assert.Contains(t, cfg.Rules, "ufw_block")
-	assert.Contains(t, cfg.Rules, "wp_scan")
-	assert.Contains(t, cfg.Rules, "auth_fail")
-}
-
-// cfgData2 is a drop-in style config: adds one file, one rule, some actions.
-var cfgData2 = `
-[[files]]
-path = "/var/log/kern.log"
-rules = ["auth_fail"]
-
-[rules.auth_fail]
-pattern = "Authentication failed"
-bantime = 1
-
-whitelist = [
-	"10.0.0.0/24"
-]
-
-[actions]
-httpblock = "do something"
-httpunblock = "do something else"
+[scans.off]
+enabled = false
+preset  = "nope"
 `
 
-var cfgData = `
-whitelist = [
-	"127.0.0.1",
-	"192.168.1.0/24"
-]
+func scanByName(t *testing.T, cfg *Config, name string) *Scan {
+	t.Helper()
+	for _, s := range cfg.Compiled {
+		if s.Name == name {
+			return s
+		}
+	}
+	t.Fatalf("scan %q not compiled", name)
+	return nil
+}
 
-ip_regex = '(\d+\.\d+\.\d+\.\d+)'
+func TestDecodeAndInherit(t *testing.T) {
+	cfg, err := Decode([]byte(cfgData))
+	mustOK(t, err)
+
+	// disabled scans are skipped entirely, even with errors in them
+	assert.Len(t, cfg.Compiled, 3)
+
+	ssh := scanByName(t, cfg, "sshd")
+	assert.Equal(t, []string{"/var/log/auth.log"}, ssh.Watch, "watch comes from preset")
+	assert.NotEmpty(t, ssh.Match, "patterns come from preset")
+	assert.Equal(t, 5, ssh.MaxHits, "scan overrides preset")
+	assert.Equal(t, 12*time.Hour, ssh.BanFor.D, "inherited from defaults")
+	assert.Equal(t, 5*time.Minute, ssh.Within.D)
+	assert.Equal(t, []string{"ipset"}, ssh.Actions)
+	assert.Equal(t, []string{"127.0.0.1", "192.168.1.0/24"}, ssh.Ignore)
+
+	wp := scanByName(t, cfg, "wp")
+	assert.Equal(t, 7*24*time.Hour, wp.BanFor.D)
+	assert.Equal(t, 2, wp.MaxHits)
+	assert.Equal(t, []string{"ipset", "slack"}, wp.Actions)
+	assert.Equal(t, []string{"127.0.0.1", "192.168.1.0/24", "10.0.0.0/8"}, wp.Ignore, "scan ignore adds to defaults")
+
+	tw := scanByName(t, cfg, "tripwire")
+	assert.True(t, tw.BanFor.Forever)
+	assert.True(t, tw.Within.Forever)
+	assert.Equal(t, "SRC=", tw.IPAfter)
+
+	assert.Equal(t, "ipset create -exist scanban hash:ip", cfg.Actions["ipset"].Setup)
+	assert.Equal(t, "", cfg.Actions["slack"].Unban)
+}
+
+func TestBuiltinDefaults(t *testing.T) {
+	cfg, err := Decode([]byte(`
+[actions.ipset]
+ban = "x"
+[scans.sshd]
+preset = "sshd"
+`))
+	mustOK(t, err)
+	s := cfg.Compiled[0]
+	assert.Equal(t, 24*time.Hour, s.BanFor.D)
+	assert.Equal(t, 10*time.Minute, s.Within.D)
+	assert.Equal(t, 3, s.MaxHits, "from preset")
+	assert.Equal(t, []string{"ipset"}, s.Actions)
+	assert.True(t, cfg.Daemon.Bans())
+	assert.True(t, cfg.Daemon.Unbans())
+}
+
+func TestPresetPatternsReplacedNotMerged(t *testing.T) {
+	cfg, err := Decode([]byte(`
+[actions.ipset]
+ban = "x"
+[scans.sshd]
+preset = "sshd"
+match  = ['only this <ip>']
+`))
+	mustOK(t, err)
+	assert.Equal(t, []string{"only this <ip>"}, cfg.Compiled[0].Match)
+}
+
+func TestCompileErrors(t *testing.T) {
+	_, err := Decode([]byte(`
+[actions.empty]
+unban = "x"
+[scans.bad]
+match  = ["foo(", "<ip> <ip>"]
+action = "missing"
+preset = "nope"
+ignore = ["not-an-ip"]
+[scans.empty]
+watch = ["/x"]
+`))
+	mustErr(t, err)
+	for _, want := range []string{
+		`action "empty": missing ban command`,
+		`unknown preset "nope"`,
+		`bad match pattern "foo("`,
+		`uses <ip> more than once`,
+		`unknown action "missing"`,
+		`"not-an-ip" is not an IP`,
+		`scan "bad": nothing to watch`,
+		`scan "empty": nothing to look for`,
+	} {
+		assert.Contains(t, err.Error(), want)
+	}
+}
+
+func TestUnknownKeys(t *testing.T) {
+	_, err := Decode([]byte("[scans.x]\nwatch = [\"/x\"]\nbann_for = \"1d\"\n"))
+	mustErr(t, err)
+	assert.Contains(t, err.Error(), "scans.x.bann_for")
+}
+
+func TestOldFormatDetected(t *testing.T) {
+	_, err := Decode([]byte(`
 bantime = 24
-threshold = 3
-action = "ipsetblock"
-unban_action = "ipsetunblock"
-
 [actions]
-blockit = "iptables -A INPUT -s $ip -j DROP && iptables -A OUTPUT -d $ip -j DROP"
-unblockit = "iptables -D INPUT -s $ip -j DROP && iptables -D OUTPUT -d $ip -j DROP"
-notify = "pingslack"
 ipsetblock = "ipset add scanban $ip"
-ipsetunblock = "ipset del scanban $ip"
-
-[rules.ufw_block]
-pattern = 'IN=\w+ .*DPT=143'
-ip_regex = ' SRC=(\d+\.\d+\.\d+\.\d+) '
-
-[rules.wp_scan]
-patterns = [
-  "wp-admin",
-  "phpMyAdmin"
-]
-bantime = 12
-action = "blockit"
-unban_action = "unblockit"
-threshold = 10
-
-[[files]]
-path = "/var/log/syslog"
-
+[rules.ssh]
+pattern = "sshd"
 [[files]]
 path = "/var/log/auth.log"
-rules = ["wp_scan"]
+rules = ["ssh"]
+`))
+	mustErr(t, err)
+	assert.Contains(t, err.Error(), "old v3 config format")
+	assert.Contains(t, err.Error(), "actions.ipsetblock")
+}
 
-[[files]]
-path = "/var/log/ufw.log"
-rules = ["ufw_block"]
-`
+func TestDropins(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
+	}
+	write("a.toml", "[defaults]\nignore = [\"10.0.0.1\"]\n[scans.sshd]\npreset = \"sshd\"\n")
+	write("b.toml", "[scans.sshd]\npreset = \"sshd\"\nmax_hits = 9\n[actions.extra]\nban = \"y\"\n")
+	write("README", "not toml")
+
+	cfg, err := LoadFile(writeTemp(t, "[defaults]\nignore = [\"127.0.0.1\"]\n[actions.ipset]\nban = \"x\"\n"))
+	mustOK(t, err)
+	mustOK(t, cfg.MergeDropin(dir))
+	mustOK(t, cfg.Compile())
+
+	assert.Len(t, cfg.Compiled, 1)
+	assert.Equal(t, 9, cfg.Compiled[0].MaxHits, "later drop-in replaces scan")
+	assert.Contains(t, cfg.Actions, "extra")
+	assert.Equal(t, []string{"127.0.0.1", "10.0.0.1"}, cfg.Defaults.Ignore)
+
+	assert.NoError(t, cfg.MergeDropin(filepath.Join(dir, "missing")), "missing dir is fine")
+}
+
+func TestSources(t *testing.T) {
+	cfg, err := Decode([]byte(`
+[actions.ipset]
+ban = "x"
+[scans.a]
+watch = ["/var/log/auth.log"]
+contains = ["a"]
+[scans.b]
+watch = ["/var/log/auth.log", "/var/log/kern.log"]
+contains = ["b"]
+`))
+	mustOK(t, err)
+	paths, scans := cfg.Sources()
+	assert.Equal(t, []string{"/var/log/auth.log", "/var/log/kern.log"}, paths)
+	assert.Len(t, scans["/var/log/auth.log"], 2)
+	assert.Len(t, scans["/var/log/kern.log"], 1)
+}
+
+func TestShippedConfigs(t *testing.T) {
+	root := "../../usr/share/scanban/etc"
+	cfg, err := LoadFile(filepath.Join(root, "scanban.toml"))
+	mustOK(t, err)
+	mustOK(t, cfg.MergeDropin(filepath.Join(root, "scanban.d")))
+	mustOK(t, cfg.Compile())
+	assert.NotEmpty(t, cfg.Compiled)
+
+	ex, err := LoadFile("../../scanban.v4.example.toml")
+	mustOK(t, err)
+	assert.NoError(t, ex.Compile())
+}
+
+func TestPresetsCompile(t *testing.T) {
+	for _, name := range PresetNames() {
+		cfg, err := Decode([]byte("[actions.ipset]\nban = \"x\"\n[scans.s]\npreset = \"" + name + "\"\n"))
+		assert.NoError(t, err, name)
+		if err == nil {
+			assert.NotEmpty(t, cfg.Compiled[0].Watch, name)
+		}
+	}
+}
+
+func writeTemp(t *testing.T, data string) string {
+	t.Helper()
+	fn := filepath.Join(t.TempDir(), "scanban.toml")
+	mustOK(t, os.WriteFile(fn, []byte(data), 0o600))
+	return fn
+}
+
+func mustOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustErr(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+}

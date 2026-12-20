@@ -84,14 +84,14 @@ func EnvVar(s string) string {
 func ValidateRegex(pattern string) error {
 	// Check for catastrophic backtracking patterns
 	dangerous := []string{
-		`(.*)*`,       // nested quantifiers
-		`(.*)+`,       // nested quantifiers
-		`(.+)*`,       // nested quantifiers
-		`(.+)+`,       // nested quantifiers
-		`(a*)*`,       // nested quantifiers on same char
-		`(a+)+`,       // nested quantifiers on same char
-		`(a|a)*`,      // alternation with overlap
-		`(a|ab)*`,     // alternation with overlap
+		`(.*)*`,   // nested quantifiers
+		`(.*)+`,   // nested quantifiers
+		`(.+)*`,   // nested quantifiers
+		`(.+)+`,   // nested quantifiers
+		`(a*)*`,   // nested quantifiers on same char
+		`(a+)+`,   // nested quantifiers on same char
+		`(a|a)*`,  // alternation with overlap
+		`(a|ab)*`, // alternation with overlap
 	}
 
 	for _, dangerous := range dangerous {

@@ -1,6 +1,7 @@
 package unban
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -11,17 +12,24 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/penguinpowernz/scanban/pkg/actions"
+	"github.com/penguinpowernz/scanban/pkg/config"
 	"github.com/penguinpowernz/scanban/pkg/sanitize"
 	"github.com/penguinpowernz/scanban/pkg/scan"
 )
 
-func NewList(fn string, do bool) (*List, error) {
+// NewList opens the unban list, creating it if needed. defs are the
+// configured actions, used to find each action's unban command.
+func NewList(fn string, do bool, defs map[string]*config.ActionConfig) (*List, error) {
 	data, err := os.ReadFile(fn)
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	list := &List{fn: fn, mu: new(sync.RWMutex), doUnbans: do}
+	list := &List{fn: fn, mu: new(sync.RWMutex), doUnbans: do, defs: defs}
 	if len(data) > 0 {
 		if _, err := toml.Decode(string(data), list); err != nil {
 			return nil, err
@@ -48,15 +56,17 @@ type List struct {
 	mu       *sync.RWMutex
 	fn       string
 	doUnbans bool
+	defs     map[string]*config.ActionConfig
 	execute  func(entry UnbanEntry) bool
 
 	Entries []UnbanEntry `json:"entries"`
 }
 
 type UnbanEntry struct {
-	Action string    `json:"action"`
-	IP     string    `json:"ip"`
-	After  time.Time `json:"after"`
+	Action  string    `toml:"action"`            // action name; a command in v3 lists
+	Command string    `toml:"command,omitempty"` // unban command, {ip} still to be replaced
+	IP      string    `toml:"ip"`
+	After   time.Time `toml:"after"`
 }
 
 func (entry *UnbanEntry) Cmd() *exec.Cmd {
@@ -64,11 +74,18 @@ func (entry *UnbanEntry) Cmd() *exec.Cmd {
 	if safeIP == "" {
 		return nil
 	}
-	cmdstring := strings.ReplaceAll(entry.Action, "$ip", safeIP)
-	cmd := exec.Command("/bin/bash", "-c", cmdstring)
-	cmd.Env = append(cmd.Env, "SB_IP="+safeIP)
-	cmd.Env = append(cmd.Env, "SB_UNBANTIME="+fmt.Sprintf("%d", entry.After.Unix()))
-	cmd.Env = append(cmd.Env, "SB_NAME="+entry.Action)
+	command := entry.Command
+	if command == "" {
+		command = entry.Action // v3 entries stored the command in action
+	}
+	command = strings.ReplaceAll(command, "{ip}", safeIP)
+	command = strings.ReplaceAll(command, "$ip", safeIP)
+	cmd := exec.Command("/bin/bash", "-c", command)
+	cmd.Env = append(os.Environ(),
+		"SB_IP="+safeIP,
+		"SB_UNBANTIME="+fmt.Sprintf("%d", entry.After.Unix()),
+		"SB_ACTION="+entry.Action,
+	)
 	return cmd
 }
 
@@ -92,21 +109,36 @@ func (list *List) Handle(c *scan.Context) {
 		return
 	}
 
-	if c.UnbanAction == "" {
+	if !list.doUnbans || c.BanForever || !c.Actioned {
 		return
 	}
 
-	if !list.doUnbans {
+	safeIP := sanitize.IP(c.IP)
+	if safeIP == "" {
+		return
+	}
+
+	var entries []UnbanEntry
+	after := c.ReleaseTime()
+	for _, name := range c.Actions {
+		def, ok := list.defs[name]
+		if !ok || def.Unban == "" {
+			continue
+		}
+		entries = append(entries, UnbanEntry{
+			Action:  name,
+			Command: actions.Expand(def.Unban, "{ip}", c),
+			IP:      safeIP,
+			After:   after,
+		})
+	}
+	if len(entries) == 0 {
 		return
 	}
 
 	if !c.DryRun {
 		list.mu.Lock()
-		list.Entries = append(list.Entries, UnbanEntry{
-			Action: c.UnbanAction,
-			IP:     c.IP,
-			After:  c.ReleaseTime(),
-		})
+		list.Entries = append(list.Entries, entries...)
 		err := list.saveUnlocked()
 		list.mu.Unlock()
 		if err != nil {
@@ -115,7 +147,7 @@ func (list *List) Handle(c *scan.Context) {
 	}
 
 	c.UnbanScheduled = true
-	c.UnbanAt = c.ReleaseTime()
+	c.UnbanAt = after
 }
 
 // save acquires the lock and writes the list to disk.

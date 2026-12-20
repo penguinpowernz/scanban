@@ -1,50 +1,34 @@
+# Local development config. The "t" prefixed commands don't exist, so nothing
+# is really banned. Try: scanban -c ./scanban.toml -d /dev/null -n -a -f auth.log
 
-ip_regex = '(\d+\.\d+\.\d+\.\d+)'
-bantime = 24
-action = "ipsetblock"
-unban_action = "ipsetunblock"
+[defaults]
+ban_for = "24h"
+action  = "ipset"
+ignore  = ["127.0.0.1"]
 
-whitelist = [
-  "127.0.0.1",
-]
+[actions.ipset]
+ban   = "tipset add scanban {ip}"
+unban = "tipset del scanban {ip}"
 
-[actions]
-blockit = "tiptables -A INPUT -s $ip -j DROP && iptables -A OUTPUT -d $ip -j DROP"
-unblockit = "tiptables -D INPUT -s $ip -j DROP && iptables -D OUTPUT -d $ip -j DROP"
-notify = "pingslack"
-ipsetblock = "tipset add scanban $ip"
-ipsetunblock = "tipset del scanban $ip"
+[actions.iptables]
+ban   = "tiptables -A INPUT -s {ip} -j DROP && tiptables -A OUTPUT -d {ip} -j DROP"
+unban = "tiptables -D INPUT -s {ip} -j DROP && tiptables -D OUTPUT -d {ip} -j DROP"
+
+[actions.notify]
+ban = "pingslack"
 
 # Jun 15 06:29:57 tunnel sshd[12431]: Invalid user camille from 80.94.95.15
 # Jun 21 12:54:36 tunnel sshd[27262]: User root from 195.178.110.160 not allowed because not listed in AllowUsers
 # Jun 21 12:53:34 tunnel sshd[27153]: Did not receive identification string from 69.162.124.238
-[rules.ssh_bruteforce]
-patterns = [
-  'sshd.*Invalid user \w+ from',
-  'sshd.*User \w+ from .* not allowed because not listed in AllowUsers',
-  'sshd.*Did not receive identification string from'
-]
-ip_regex = 'from (\d+.\d+.\d+.\d+)'
-threshold = 1
+[scans.sshd]
+preset   = "sshd"
+watch    = ["/var/log/syslog", "/var/log/auth.log"]
+max_hits = 1
 
-[rules.wp_scan]
-patterns = [
-  "wp-admin",
-  "phpMyAdmin"
-]
+[scans.wp-scan]
+watch    = ["/var/log/ufw.log"]
+contains = ["wp-admin", "phpMyAdmin"]
 
-[[files]]
-path = "/var/log/syslog"
-rules = ["ssh_bruteforce"]
-
-[[files]]
-path = "/var/log/auth.log"
-rules = ["ssh_bruteforce"]
-
-[[files]]
-path = "/var/log/ufw.log"
-rules = ["wp_scan"]
-
-# [[files]]
-# path = "docker://influxdb"
-# rules = ["ssh_bruteforce"]
+# [scans.influxdb]
+# preset = "sshd"
+# watch  = ["docker://influxdb"]

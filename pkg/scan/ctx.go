@@ -12,21 +12,23 @@ type Handler interface {
 }
 
 type Context struct {
-	Engine Handler `toml:"-"` // per-file rule engine, set by the scanner
-	Filename       string    `json:"filename"`
-	IP             string    `json:"ip"`
-	Action         string    `json:"action"`
-	Actioned       bool      `json:"actioned"`
-	BanTime        int       `json:"bantime"`
-	Threshold      int       `json:"threshold"`
-	UnbanAction    string    `json:"unban_action"`
-	UnbanScheduled bool      `json:"unban_scheduled"`
-	UnbanAt        time.Time `json:"unban_at,omitempty"`
-	Matched        bool      `json:"matched"`
-	Match          string    `json:"match"`
-	Line           string    `json:"line"`
-	RuleName       string    `json:"rule_name"`
-	Started        time.Time `json:"started"`
+	Engine         Handler       `json:"-"` // per-source rule engine, set by the scanner
+	Filename       string        `json:"filename"`
+	IP             string        `json:"ip"`
+	Scan           string        `json:"scan"`
+	Actions        []string      `json:"actions"`
+	Actioned       bool          `json:"actioned"`
+	BanFor         time.Duration `json:"ban_for"`
+	BanForever     bool          `json:"ban_forever"`
+	Threshold      int           `json:"threshold"`
+	Within         time.Duration `json:"within"` // 0 means hits never expire
+	UnbanScheduled bool          `json:"unban_scheduled"`
+	UnbanAt        time.Time     `json:"unban_at,omitempty"`
+	Matched        bool          `json:"matched"`
+	Match          string        `json:"match"`
+	Line           string        `json:"line"`
+	RuleName       string        `json:"rule_name"` // label for metrics; the scan name
+	Started        time.Time     `json:"started"`
 	DryRun         bool
 	err            error
 }
@@ -49,7 +51,10 @@ func (c *Context) GetError() error {
 	return c.err
 }
 
-// ReleaseTime returns the release time of the ban
+// ReleaseTime returns when the ban ends. It is the zero time for permanent bans.
 func (c *Context) ReleaseTime() time.Time {
-	return time.Now().Add(time.Duration(c.BanTime) * time.Hour)
+	if c.BanForever {
+		return time.Time{}
+	}
+	return time.Now().Add(c.BanFor)
 }

@@ -1,16 +1,9 @@
-# SSH brute force detection. You may want a higher threshold to allow for
-# fat-fingered usernames or passwords before triggering a ban.
+# SSH brute force detection, using the built-in sshd preset. It watches
+# /var/log/auth.log and bans after 3 failures within 10 minutes. The higher
+# max_hits allows for a fat-fingered password before you lock yourself out.
 
-[rules.ssh_bruteforce]
-patterns = [
-  'sshd.*Invalid user \w+ from',
-  'sshd.*User \w+ from .* not allowed because not listed in AllowUsers',
-  'sshd.*Did not receive identification string from',
-  'sshd.*Failed password for'
-]
-ip_regex = 'from (\d+.\d+.\d+.\d+)'
-threshold = 3
-
-[[files]]
-path = "/var/log/auth.log"
-rules = ["ssh_bruteforce"]
+[scans.sshd]
+preset   = "sshd"
+#max_hits = 3
+#within   = "10m"
+#watch    = ["/var/log/secure"]   # RHEL-style systems

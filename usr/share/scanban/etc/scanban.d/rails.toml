@@ -1,29 +1,9 @@
-# Ban IPs that probe a Rails app for PHP scripts, admin panels, and common
-# exploit paths — things a Rails app should never serve.
+# Ban IPs that probe a Rails app for PHP scripts, admin panels and common
+# exploit paths: things a Rails app should never serve. Set watch to your
+# app's log and enable it.
 
-[rules.php_probe]
-patterns = [
-  '\.php" for',
-  '\.pl" for',
-  '\.aspx" for',
-  '\.cgi" for',
-  "XDEBUG_SESSION_START=phpstorm",
-  "/cgi-bin/",
-  "/phpMyAdmin/",
-  "/webfig/",
-  "/wp-admin/",
-  "/wp-includes/",
-  "/wordpress",
-  "/boaform/",
-  "/kube-system/daemonsets/",
-  '/autodiscover/autodiscover\.json\?@zdi/Powershell',
-  "/api/sonicos/auth",
-  "/dana-na/",
-  '/\.git/',
-  '/\.env" for',
-]
-
-[[files]]
-path = "/opt/railsapp/log/production.log"
-ip_regex = 'for (\d+\.\d+\.\d+\.\d+) at'
-rules = ["php_probe"]
+[scans.rails-probes]
+enabled = false
+preset  = "rails-probes"
+watch   = ["/opt/railsapp/log/production.log"]
+#ban_for = "7d"

@@ -1,40 +1,69 @@
-#dry_run = true
-#verbose = true
-#include = /etc/scanban.d
-#do_bans = true
-#do_unbans = true
-#byo_tcp = "127.0.0.1:7733"
-#byo_uds = "/var/run/scanban.socket
+# scanban config
+#
+# Each [scans.<name>] block says what log to watch, what to look for, and
+# what to do. Scans can live here or in drop-in files in /etc/scanban.d
+# (one scan per file works well). Check your config with: scanban -t
 
-whitelist = [
+# ---------------------------------------------------------------------------
+# Defaults. Every scan inherits these and can override any of them.
+# ---------------------------------------------------------------------------
+[defaults]
+ban_for  = "24h"        # "30m", "7d", "2w" or "forever"
+max_hits = 1            # hits needed to trigger a ban...
+within   = "10m"        # ...inside this window (older hits are forgotten)
+action   = "ipset"      # an [actions.*] name, or a list of them
+ignore   = [            # IPs and CIDR ranges that are never banned
   "127.0.0.1",
-
-  # if you're using docker this ensures that docker's gateway doesn't get blocked
-  #"172.17.0.0/16",
-  #"172.18.0.0/16",
-  #"172.19.0.0/16",
-  #"172.20.0.0/16",
+  "::1",
+  # if you're using docker this stops docker's gateways from being banned
+  #"172.16.0.0/12",
 ]
 
-bantime = 24 # hours
+# ---------------------------------------------------------------------------
+# Actions come in ban/unban pairs, so a scan names one action and the unban
+# happens automatically when ban_for runs out. These placeholders are filled
+# in: {ip}, {scan}, {ban_for}, {source}. The commands also get the variables
+# $SB_IP, $SB_SCAN, $SB_ACTION, $SB_BAN_FOR, $SB_FILENAME and $SB_LINE.
+# ---------------------------------------------------------------------------
+[actions.ipset]
+setup = "ipset create -exist scanban hash:ip"   # optional, runs once at startup
+ban   = "ipset add -exist scanban {ip}"
+unban = "ipset del -exist scanban {ip}"
+# block the set with: iptables -I INPUT -m set --match-set scanban src -j DROP
 
-[actions]
-ipsetblock = "ipset add scanban $ip"
-ipsetunblock = "ipset del scanban $ip"
-#slackalert = "/usr/bin/slackalert '$desc $ip'"
+[actions.iptables]
+ban   = "iptables -I INPUT -s {ip} -j DROP"
+unban = "iptables -D INPUT -s {ip} -j DROP"
 
-# Define named rules, then attach them to files below.
-# Rules inherit global settings (bantime, ip_regex, action, etc.) for any
-# fields left unset. Per-file settings override globals; per-rule settings
-# override per-file settings.
+# An action without an unban is fine, e.g. for notifications:
+#[actions.slack]
+#ban = "/usr/bin/slackalert '{scan}: banned {ip} for {ban_for}'"
 
-# [rules.my_rule]
-# patterns = ["pattern one", "pattern two"]
-# ip_regex = '(\d+\.\d+\.\d+\.\d+)'   # optional override
-# action = "ipsetblock"                  # optional override
-# threshold = 3                          # optional override
-# bantime = 24                           # optional override
+# ---------------------------------------------------------------------------
+# Scans. Built-in presets: sshd, nginx-badbots, rails-probes, tripwire.
+# The shipped drop-ins in /etc/scanban.d show how to use them.
+#
+# A custom scan looks like this. Write <ip> where the address appears:
+#
+# [scans.myapp]
+# watch    = ["/var/log/myapp.log", "docker://myapp"]
+# match    = ['login failed for user .* from <ip>']
+# contains = ["plain text, no regex needed"]   # IP found automatically
+# ip_after = "client="                         # optional hint for contains
+# max_hits = 5
+# within   = "1h"
+# ban_for  = "7d"
+# action   = ["ipset", "slack"]
+# enabled  = false                             # turn off without deleting
+# ---------------------------------------------------------------------------
 
-# [[files]]
-# path = "/var/log/auth.log"
-# rules = ["my_rule"]
+# ---------------------------------------------------------------------------
+# Runtime settings, all optional
+# ---------------------------------------------------------------------------
+[daemon]
+#include    = "/etc/scanban.d"
+#unban_list = "/var/lib/scanban/unbanlist.toml"
+#dry_run    = false
+#verbose    = false
+#do_bans    = true
+#do_unbans  = true

@@ -1,0 +1,74 @@
+# scanban v4 config: draft proposal
+# =================================
+# Design goals:
+#   * the shortest useful config is a few lines, and the shipped defaults actually ban
+#   * each thing you protect is written in one place, not split between [rules] and [[files]]
+#   * no separate ip_regex: write <ip> where the address appears in the pattern
+#   * durations say their unit ("10m", "24h", "7d"); thresholds have a time window
+
+# ---------------------------------------------------------------------------
+# Defaults. Every scan inherits these, and each can override any of them.
+# ---------------------------------------------------------------------------
+[defaults]
+ban_for   = "24h"        # "30m", "7d", "forever"
+max_hits  = 1            # hits needed to trigger a ban...
+within    = "10m"        # ...inside this window (old hits are forgotten)
+action    = "ipset"      # name of an [actions.*] block
+ignore    = ["127.0.0.1", "::1", "10.0.0.0/8", "192.168.0.0/16"]
+
+# ---------------------------------------------------------------------------
+# Actions come in ban/unban pairs, so a scan names one action and the unban
+# is implied. {ip}, {scan}, {ban_for}, {source} are substituted (the log line is
+# only available as $SB_LINE, since quoting it into a command is unsafe).
+# ---------------------------------------------------------------------------
+[actions.ipset]
+ban   = "ipset add scanban {ip}"
+unban = "ipset del scanban {ip}"
+setup = "ipset create -exist scanban hash:ip"   # optional, runs once at startup
+
+[actions.iptables]
+ban   = "iptables -I INPUT -s {ip} -j DROP"
+unban = "iptables -D INPUT -s {ip} -j DROP"
+
+[actions.slack]                     # an action with no unban is fine
+ban = "/usr/bin/slackalert '{scan}: banned {ip}'"
+
+# ---------------------------------------------------------------------------
+# Scans: what to watch + what to look for + what to do, together.
+# ---------------------------------------------------------------------------
+
+# Built-in scans ship with scanban, so you only need to turn them on:
+[scans.sshd]
+preset   = "sshd"        # patterns and log path come from the preset
+max_hits = 3             # override just what you care about
+
+# A custom scan, written in full:
+[scans.rails-probes]
+watch = ["/opt/railsapp/log/production.log", "docker://railsapp"]
+match = [
+  'Started GET "[^"]*\.(php|pl|aspx|cgi)[^"]*" for <ip>',
+  'Started GET "/(wp-admin|wp-includes|phpMyAdmin|cgi-bin|boaform|\.git|\.env)[^"]*" for <ip>',
+]
+ban_for = "7d"
+action  = ["ipset", "slack"]   # one action or a list
+
+# "contains" takes plain substrings, so there's no regex escaping to get wrong.
+# The IP is still found with the default IP matcher.
+[scans.tripwire]
+watch    = ["/var/log/kern.log"]
+contains = ["tripwire "]
+ip_after = "SRC="        # optional hint: take the IP that follows this text
+ban_for  = "forever"
+
+# Turn a scan off without deleting it:
+[scans.nginx-404]
+enabled = false
+preset  = "nginx-badbots"
+
+# ---------------------------------------------------------------------------
+# Runtime settings, all optional
+# ---------------------------------------------------------------------------
+[daemon]
+include    = "/etc/scanban.d"          # drop-ins: one scan per file works well
+unban_list = "/var/lib/scanban/unbanlist.toml"
+dry_run    = false

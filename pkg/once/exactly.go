@@ -10,11 +10,11 @@ import (
 const windowSize = 50
 
 var (
-	mu     sync.Mutex
-	ring   [windowSize]string // circular buffer of hash strings
-	head   int                // next slot to write
-	count  int                // number of valid entries in ring (0..windowSize)
-	seen   = make(map[string]bool)
+	mu    sync.Mutex
+	ring  [windowSize]string // circular buffer of hash strings
+	head  int                // next slot to write
+	count int                // number of valid entries in ring (0..windowSize)
+	seen  = make(map[string]bool)
 )
 
 func Handle(c *scan.Context) {

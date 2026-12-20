@@ -23,10 +23,10 @@ type Metrics struct {
 	StartTime time.Time
 
 	// Totals
-	LinesTotal    int
-	BansTotal     int
-	ErrorsTotal   int
-	UniqueIPsSeen map[string]bool
+	LinesTotal      int
+	BansTotal       int
+	ErrorsTotal     int
+	UniqueIPsSeen   map[string]bool
 	UniqueIPsBanned map[string]bool
 
 	// Per-file stats
@@ -82,19 +82,19 @@ type RateLimitStats struct {
 
 // StateFile represents the YAML structure written to disk
 type StateFile struct {
-	UpdatedAt      time.Time              `yaml:"updated_at"`
-	UptimeSeconds  float64                `yaml:"uptime_seconds"`
-	LinesTotal     int                    `yaml:"lines_total"`
-	LinesPerSecond float64                `yaml:"lines_per_second"`
-	BansTotal      int                    `yaml:"bans_total"`
-	UniqueIPsSeen  int                    `yaml:"unique_ips_seen"`
+	UpdatedAt       time.Time             `yaml:"updated_at"`
+	UptimeSeconds   float64               `yaml:"uptime_seconds"`
+	LinesTotal      int                   `yaml:"lines_total"`
+	LinesPerSecond  float64               `yaml:"lines_per_second"`
+	BansTotal       int                   `yaml:"bans_total"`
+	UniqueIPsSeen   int                   `yaml:"unique_ips_seen"`
 	UniqueIPsBanned int                   `yaml:"unique_ips_banned"`
-	Files          map[string]*FileStats  `yaml:"files"`
-	Rules          map[string]*RuleStats  `yaml:"rules"`
-	Actions        map[string]int         `yaml:"actions"`
-	Errors         *ErrorStats            `yaml:"errors"`
-	RateLimiting   *RateLimitStats        `yaml:"rate_limiting"`
-	TopBannedIPs   []IPCount              `yaml:"top_banned_ips,omitempty"`
+	Files           map[string]*FileStats `yaml:"files"`
+	Rules           map[string]*RuleStats `yaml:"rules"`
+	Actions         map[string]int        `yaml:"actions"`
+	Errors          *ErrorStats           `yaml:"errors"`
+	RateLimiting    *RateLimitStats       `yaml:"rate_limiting"`
+	TopBannedIPs    []IPCount             `yaml:"top_banned_ips,omitempty"`
 }
 
 // IPCount represents an IP and its ban count
@@ -113,8 +113,8 @@ func New() *Metrics {
 		Rules:           make(map[string]*RuleStats),
 		Actions:         make(map[string]int),
 		IPBanCounts:     make(map[string]int),
-		Errors: &ErrorStats{},
-		RateLimiting: &RateLimitStats{},
+		Errors:          &ErrorStats{},
+		RateLimiting:    &RateLimitStats{},
 	}
 }
 
@@ -166,8 +166,8 @@ func (m *Metrics) Handle(c *scan.Context) {
 		if c.RuleName != "" && m.Rules[c.RuleName] != nil {
 			m.Rules[c.RuleName].Bans++
 		}
-		if c.Action != "" {
-			m.Actions[c.Action]++
+		for _, a := range c.Actions {
+			m.Actions[a]++
 		}
 		if c.Filename != "" && m.Files[c.Filename] != nil {
 			m.Files[c.Filename].Bans++

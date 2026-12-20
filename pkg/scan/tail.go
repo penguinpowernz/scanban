@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-var scanAll bool
+// ScanAll makes tailers read files from the start instead of only new lines.
+var ScanAll bool
 
 type tailer interface {
 	Tail(ctx context.Context, lines chan string)
@@ -23,13 +24,13 @@ func NewTailerFromFileConfig(path string) (tailer, error) {
 
 	switch {
 	case strings.HasPrefix(path, "docker://"):
-		t, err = NewDockerTailer(path, !scanAll)
+		t, err = NewDockerTailer(path, !ScanAll)
 		if err != nil {
 			log.Printf("failed to open %s: %s", path, err)
 			return nil, err
 		}
 	case path != "":
-		t, err = NewTailer(path, !scanAll)
+		t, err = NewTailer(path, !ScanAll)
 		if err != nil {
 			log.Printf("failed to open %s: %s", path, err)
 			return nil, err
