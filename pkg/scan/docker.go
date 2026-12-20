@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"log"
 	"os/exec"
 	"strings"
 	"time"
@@ -70,7 +71,10 @@ func (t *DockerTailer) Close() {
 }
 
 func (t *DockerTailer) readLine(lines chan string) {
-	line, err := t.r.ReadString('\n')
+	line, truncated, err := readLine(t.r)
+	if truncated {
+		log.Printf("docker://%s: line longer than %d bytes, truncated", t.name, MaxLineLength)
+	}
 	if err == io.EOF {
 		time.Sleep(time.Second)
 		return

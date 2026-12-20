@@ -107,9 +107,12 @@ func (t *Tailer) Tail(ctx context.Context, lines chan string) {
 	for {
 		// Drain all available lines before checking for rotation/ctx
 		for {
-			line, err := t.r.ReadString('\n')
+			line, truncated, err := readLine(t.r)
+			if truncated {
+				log.Printf("%s: line longer than %d bytes, truncated", t.fn, MaxLineLength)
+			}
 			if line != "" {
-				lines <- strings.TrimRight(line, "\n")
+				lines <- line
 			}
 			if err == io.EOF {
 				break // no more data right now

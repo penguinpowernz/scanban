@@ -1,7 +1,6 @@
 package scan
 
 import (
-	"bufio"
 	"context"
 	"os"
 )
@@ -18,13 +17,7 @@ func FromStdin(dryRun bool, engine Handler) Scanners {
 }
 
 func scanStdin(ctx context.Context, ch chan string) {
-	scanner := bufio.NewScanner(os.Stdin)
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return
-		case ch <- scanner.Text():
-		}
+	if readLines(ctx, "stdin", os.Stdin, ch) {
+		close(ch)
 	}
-	close(ch)
 }

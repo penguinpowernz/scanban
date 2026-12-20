@@ -1,8 +1,8 @@
 package scan
 
 import (
-	"bufio"
 	"context"
+	"log"
 	"os"
 )
 
@@ -21,18 +21,13 @@ func scanFile(filename string) func(ctx context.Context, ch chan string) {
 	return func(ctx context.Context, ch chan string) {
 		f, err := os.Open(filename)
 		if err != nil {
+			log.Printf("failed to open %s: %s", filename, err)
 			close(ch)
 			return
 		}
 		defer f.Close()
-		scanner := bufio.NewScanner(f)
-		for scanner.Scan() {
-			select {
-			case <-ctx.Done():
-				return
-			case ch <- scanner.Text():
-			}
+		if readLines(ctx, filename, f, ch) {
+			close(ch)
 		}
-		close(ch)
 	}
 }
