@@ -139,3 +139,15 @@ func TestCooldownConcurrent(t *testing.T) {
 		t.Errorf("Expected size 1 after concurrent writes, got %d", cooldown.Size())
 	}
 }
+
+func TestCooldownForget(t *testing.T) {
+	c := NewCooldown(time.Hour)
+	c.Record("10.1.1.1")
+	if c.Allow("10.1.1.1") {
+		t.Fatal("expected cooldown")
+	}
+	c.Forget("10.1.1.1")
+	if !c.Allow("10.1.1.1") {
+		t.Fatal("expected Forget to clear the cooldown")
+	}
+}

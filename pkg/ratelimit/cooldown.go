@@ -47,6 +47,13 @@ func (c *Cooldown) Record(ip string) {
 	c.mu.Unlock()
 }
 
+// Forget clears an IP's cooldown, e.g. when its ban failed
+func (c *Cooldown) Forget(ip string) {
+	c.mu.Lock()
+	delete(c.recentBans, ip)
+	c.mu.Unlock()
+}
+
 // cleanup periodically removes old entries from the map
 func (c *Cooldown) cleanup() {
 	ticker := time.NewTicker(10 * time.Minute)

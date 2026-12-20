@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,8 +20,10 @@ import (
 	"github.com/penguinpowernz/scanban/pkg/scan"
 	"github.com/penguinpowernz/scanban/pkg/threshold"
 	"github.com/penguinpowernz/scanban/pkg/unban"
-	"github.com/penguinpowernz/scanban/pkg/whitelist"
 )
+
+// actionWorkers is how many ban commands may run at once.
+const actionWorkers = 4
 
 var (
 	cfgFile   string
@@ -36,16 +40,17 @@ var (
 
 func main() {
 	flag.StringVar(&cfgFile, "c", "/etc/scanban.toml", "config file")
-	flag.StringVar(&dropInDir, "d", "/etc/scanban.d", "drop-in directory")
+	flag.StringVar(&dropInDir, "d", "", "drop-in directory (default from config, or /etc/scanban.d)")
 	flag.BoolVar(&dryRun, "n", false, "dry run")
 	flag.StringVar(&filename, "f", "", "entire file to scan")
 	flag.BoolVar(&scanAll, "a", false, "scan the entirety of the file, not just new lines")
-	flag.StringVar(&unbanlist, "u", "", "unbanlist file")
+	flag.StringVar(&unbanlist, "u", "", "unban list file (default from config, or /var/lib/scanban/unbanlist.toml)")
 	flag.BoolVar(&verbose, "v", false, "verbose")
 	flag.BoolVar(&dumpCfg, "x", false, "dump complete merged config")
 	flag.BoolVar(&testCfg, "t", false, "test complete merged config")
 	flag.StringVar(&stateFile, "s", "/var/run/scanban.state", "state file path for metrics")
 	flag.Parse()
+	scan.ScanAll = scanAll
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -57,9 +62,16 @@ func main() {
 	}
 
 	overwriteConfigWithFlags(cfg)
-	cfg.MergeDropin(dropInDir)
+	if err := cfg.MergeDropin(dropInDir); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := cfg.Compile(); err != nil {
+		log.Fatalf("config has errors:\n%s", err)
+	}
 
 	if testCfg {
+		printSummary(cfg)
 		return
 	}
 
@@ -68,53 +80,57 @@ func main() {
 		return
 	}
 
+	if len(cfg.Compiled) == 0 {
+		log.Fatal("no scans are enabled; add a [scans.<name>] block to the config")
+	}
+
 	// open the unban list
 	log.Println("opening unban list")
-	ublist, err := unban.NewList(cfg.UnbanList, cfg.DoUnbans)
+	ublist, err := unban.NewList(cfg.Daemon.UnbanList, cfg.Daemon.Unbans(), cfg.Actions)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	if !dryRun && cfg.DoUnbans {
+	if !dryRun && cfg.Daemon.Unbans() {
 		log.Println("starting unban loop")
 		go unban.Loop(ctx, ublist)
 	}
 
-	log.Println("selecting scanner strategy")
-
-	// engineFor builds a per-file rule engine from a FileConfig's compiled rules.
-	engineFor := func(fc *config.FileConfig) scan.Handler {
-		ruls := rules.BuildRules(fc.CompiledRules)
-		log.Printf("built %d rules for %s", len(ruls), fc.Path)
-		return rules.NewEngine(ruls)
+	actor := actions.BuildActions(cfg.Actions, cfg.Daemon.Bans())
+	if !dryRun && cfg.Daemon.Bans() {
+		var used []string
+		for _, s := range cfg.Compiled {
+			used = append(used, s.Actions...)
+		}
+		actor.Setup(used)
 	}
 
-	// globalEngine collects all rules across all files for use with -f / stdin.
-	globalEngine := func() scan.Handler {
-		var allRules []*config.RuleConfig
-		for _, fc := range cfg.Files {
-			allRules = append(allRules, fc.CompiledRules...)
-		}
-		ruls := rules.BuildRules(allRules)
-		log.Printf("built %d rules (global)", len(ruls))
+	log.Println("selecting scanner strategy")
+	sources, scansFor := cfg.Sources()
+
+	// engineFor builds a rule engine from the scans watching a source.
+	engineFor := func(source string) scan.Handler {
+		ruls := rules.BuildRules(scansFor[source])
+		log.Printf("watching %s with %d scans", source, len(ruls))
 		return rules.NewEngine(ruls)
-	}()
+	}
 
 	var scanners scan.Scanners
 	switch {
 	case filename == "-":
-		scanners = scan.FromStdin(dryRun, globalEngine)
+		scanners = scan.FromStdin(dryRun, rules.NewEngine(rules.BuildRules(cfg.Compiled)))
 	case filename != "":
-		scanners = scan.FromFile(filename, dryRun, globalEngine)
+		scanners = scan.FromFile(filename, dryRun, rules.NewEngine(rules.BuildRules(cfg.Compiled)))
 	default:
-		scanners = scan.BuildScanners(cfg.Files, dryRun, engineFor)
+		scanners = scan.BuildScanners(sources, dryRun, engineFor)
+	}
+
+	if len(scanners) == 0 {
+		log.Fatal("none of the watched log sources could be opened")
 	}
 
 	log.Println("building line handlers")
-	wl := whitelist.New(cfg.Whitelist)
 	thresholds := threshold.New()
-	actor := actions.BuildActions(cfg.Actions, cfg.DoBans)
-	log.Println("built", len(cfg.Actions), "actions")
 	logger := logit.New()
 	elogger := logit.Errors(verbose)
 
@@ -123,17 +139,31 @@ func main() {
 	// Start metrics writer goroutine
 	go metrics.StartWriter(ctx, stateFile, 5*time.Second)
 
-	for line := range scanners.Scan(ctx) {
-		once.Handle(line)        // ensure each line is processed only once
-		line.Engine.Handle(line) // run the per-file rule engine
-		wl.Handle(line)          // ignore whitelisted IPs
-		thresholds.Handle(line)  // check offense threshold
-		actor.Handle(line)       // execute ban actions
-		ublist.Handle(line)      // schedule unban
-		logger.Handle(line)      // log the action taken
+	// finish is the rest of the chain after the ban. Lines whose ban is queued
+	// reach it from an action worker once the ban commands have run, so it
+	// must be safe to call concurrently.
+	finish := func(line *scan.Context) {
+		ublist.Handle(line) // schedule unban
+		logger.Handle(line) // log the action taken
 		elogger.Handle(line)
 		metrics.Handle(line)
 	}
+
+	// ban commands run on workers so they don't pause reading the logs
+	actor.Start(actionWorkers, finish)
+
+	for line := range scanners.Scan(ctx) {
+		once.Handle(line)        // ensure each line is processed only once
+		line.Engine.Handle(line) // run the per-file rule engine
+		thresholds.Handle(line)  // check offense threshold
+		if actor.Submit(line) {  // queue ban actions
+			continue // the worker calls finish
+		}
+		finish(line)
+	}
+
+	// let queued bans run and be scheduled for unban before exiting
+	actor.Close()
 
 	metrics.Done()
 	log.Printf("%d lines scanned in %0.2f seconds", metrics.Lines, metrics.Duration)
@@ -145,27 +175,38 @@ func main() {
 
 // overwriteConfigWithFlags overwrites the loaded config file with CLI flags
 func overwriteConfigWithFlags(cfg *config.Config) {
-	if cfg.Include != "" && dropInDir == "" {
-		dropInDir = cfg.Include
+	if dropInDir == "" {
+		dropInDir = cfg.Daemon.Include
+	}
+	if dropInDir == "" {
+		dropInDir = config.DefaultInclude
 	}
 
 	if unbanlist != "" {
-		cfg.UnbanList = unbanlist
+		cfg.Daemon.UnbanList = unbanlist
+	}
+	if cfg.Daemon.UnbanList == "" {
+		cfg.Daemon.UnbanList = config.DefaultUnbanList
 	}
 
 	if dryRun {
-		cfg.DryRun = true
+		cfg.Daemon.DryRun = true
 	}
-
 	if verbose {
-		cfg.Verbose = true
+		cfg.Daemon.Verbose = true
 	}
+	verbose = cfg.Daemon.Verbose
+	dryRun = cfg.Daemon.DryRun
+}
 
-	if cfg.Verbose {
-		verbose = true
-	}
-
-	if cfg.DryRun {
-		dryRun = true
+// printSummary describes the compiled config for -t.
+func printSummary(cfg *config.Config) {
+	fmt.Printf("config OK: %d scans enabled\n", len(cfg.Compiled))
+	for _, s := range cfg.Compiled {
+		fmt.Printf("\n[%s] %s\n", s.Name, s.Desc)
+		fmt.Printf("  watch:    %s\n", strings.Join(s.Watch, ", "))
+		fmt.Printf("  patterns: %d\n", len(s.Match)+len(s.Contains))
+		fmt.Printf("  ban:      after %d hits within %s, using %s\n", s.MaxHits, s.Within, strings.Join(s.Actions, ", "))
+		fmt.Printf("  ban_for:  %s\n", s.BanFor)
 	}
 }
