@@ -2,6 +2,9 @@ package metrics
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strings"
@@ -24,7 +27,8 @@ type Metrics struct {
 
 	// Totals
 	LinesTotal      int
-	BansTotal       int
+	BansTotal       int // lifetime bans (seeded by Load)
+	SessionBans     int // bans since this process started
 	ErrorsTotal     int
 	UniqueIPsSeen   map[string]bool
 	UniqueIPsBanned map[string]bool
@@ -48,7 +52,9 @@ type Metrics struct {
 	IPBanCounts map[string]int
 }
 
-// FileStats tracks metrics for a single log file/container
+// FileStats tracks metrics for a single log file/container.
+// Matches counts lines that matched one of the file's scan patterns, whether
+// or not a ban followed (threshold not met, whitelisted, rate limited, ...).
 type FileStats struct {
 	Lines   int `yaml:"lines"`
 	Matches int `yaml:"matches"`
@@ -56,7 +62,9 @@ type FileStats struct {
 	Errors  int `yaml:"errors"`
 }
 
-// RuleStats tracks metrics for a single rule
+// RuleStats tracks metrics for a single scan (rule).
+// Matches counts pattern matches (hits) regardless of whether the line was
+// later rejected; Bans counts matches that ended in a ban being actioned.
 type RuleStats struct {
 	Matches int `yaml:"matches"`
 	Bans    int `yaml:"bans"`
@@ -80,13 +88,28 @@ type RateLimitStats struct {
 	GlobalBlocked   int `yaml:"global_blocked"`
 }
 
-// StateFile represents the YAML structure written to disk
+// StateFile represents the YAML structure written to disk.
+//
+// Key semantics:
+//   - Files is keyed by the source string exactly as it appears in a scan's
+//     `watch` list in the config (a file path, or "docker://name"). With -f the
+//     key is the -f path, and "stdin" for -f -.
+//   - Rules is keyed by the scan name, i.e. the <name> in `[scans.<name>]`.
+//   - Matches (files and rules) = pattern hits, counted before threshold,
+//     whitelist and rate-limit checks. Bans = hits that were actioned.
+//   - BansTotal is the lifetime total, carried across daemon restarts.
+//     SessionBans is the number since the current daemon started.
+//     Lines, files, rules, actions, errors and ip_ban_counts are also lifetime.
+//   - UptimeSeconds and LinesPerSecond describe the current session only.
+//   - UniqueIPsSeen counts the current session only; UniqueIPsBanned is
+//     lifetime (derived from IPBanCounts).
 type StateFile struct {
 	UpdatedAt       time.Time             `yaml:"updated_at"`
 	UptimeSeconds   float64               `yaml:"uptime_seconds"`
 	LinesTotal      int                   `yaml:"lines_total"`
 	LinesPerSecond  float64               `yaml:"lines_per_second"`
 	BansTotal       int                   `yaml:"bans_total"`
+	SessionBans     int                   `yaml:"session_bans"`
 	UniqueIPsSeen   int                   `yaml:"unique_ips_seen"`
 	UniqueIPsBanned int                   `yaml:"unique_ips_banned"`
 	Files           map[string]*FileStats `yaml:"files"`
@@ -95,6 +118,78 @@ type StateFile struct {
 	Errors          *ErrorStats           `yaml:"errors"`
 	RateLimiting    *RateLimitStats       `yaml:"rate_limiting"`
 	TopBannedIPs    []IPCount             `yaml:"top_banned_ips,omitempty"`
+	// IPBanCounts is the full per-IP ban count, used to carry state across restarts.
+	IPBanCounts map[string]int `yaml:"ip_ban_counts,omitempty"`
+}
+
+// ReadStateFile parses a state file written by WriteStateFile. A missing file
+// returns an error wrapping os.ErrNotExist.
+func ReadStateFile(path string) (*StateFile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading state file: %w", err)
+	}
+	var st StateFile
+	if err := yaml.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("parsing state file %s: %w", path, err)
+	}
+	return &st, nil
+}
+
+// Load seeds the global metrics from an existing state file so counts are
+// lifetime across restarts. A missing or corrupt file starts from zero.
+func Load(path string) error { return global.Load(path) }
+
+// Load seeds m from the state file at path. Missing file is not an error;
+// a corrupt one is logged and returned, leaving m untouched.
+func (m *Metrics) Load(path string) error {
+	st, err := ReadStateFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		log.Printf("metrics: starting from zero: %v", err)
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.LinesTotal = st.LinesTotal
+	m.BansTotal = st.BansTotal
+	for k, v := range st.Files {
+		if v != nil {
+			c := *v
+			m.Files[k] = &c
+		}
+	}
+	for k, v := range st.Rules {
+		if v != nil {
+			c := *v
+			m.Rules[k] = &c
+		}
+	}
+	for k, v := range st.Actions {
+		m.Actions[k] = v
+	}
+	if st.Errors != nil {
+		*m.Errors = *st.Errors
+	}
+	if st.RateLimiting != nil {
+		*m.RateLimiting = *st.RateLimiting
+	}
+	for k, v := range st.IPBanCounts {
+		m.IPBanCounts[k] = v
+		m.UniqueIPsBanned[k] = true
+	}
+	if len(st.IPBanCounts) == 0 {
+		// older state files only have the top 10
+		for _, ic := range st.TopBannedIPs {
+			m.IPBanCounts[ic.IP] = ic.Count
+			m.UniqueIPsBanned[ic.IP] = true
+		}
+	}
+	return nil
 }
 
 // IPCount represents an IP and its ban count
@@ -159,6 +254,7 @@ func (m *Metrics) Handle(c *scan.Context) {
 	// Track successful bans
 	if c.Actioned {
 		m.BansTotal++
+		m.SessionBans++
 		if c.IP != "" {
 			m.UniqueIPsBanned[c.IP] = true
 			m.IPBanCounts[c.IP]++
@@ -223,6 +319,8 @@ func (m *Metrics) WriteStateFile(path string) error {
 		LinesTotal:      m.LinesTotal,
 		LinesPerSecond:  linesPerSec,
 		BansTotal:       m.BansTotal,
+		SessionBans:     m.SessionBans,
+		IPBanCounts:     m.IPBanCounts,
 		UniqueIPsSeen:   len(m.UniqueIPsSeen),
 		UniqueIPsBanned: len(m.UniqueIPsBanned),
 		Files:           m.Files,

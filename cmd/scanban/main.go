@@ -136,8 +136,14 @@ func main() {
 
 	log.Println("starting scanner loop")
 
-	// Start metrics writer goroutine
-	go metrics.StartWriter(ctx, stateFile, 5*time.Second)
+	// Dry runs must not seed from or overwrite the live state file, so
+	// neither load nor write metrics in that mode.
+	if !dryRun {
+		if err := metrics.Load(stateFile); err != nil {
+			log.Printf("could not load previous stats from %s, starting from zero: %v", stateFile, err)
+		}
+		go metrics.StartWriter(ctx, stateFile, 5*time.Second)
+	}
 
 	// finish is the rest of the chain after the ban. Lines whose ban is queued
 	// reach it from an action worker once the ban commands have run, so it

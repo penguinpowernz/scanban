@@ -113,12 +113,14 @@ Usage of scanban:
 `scanban-tui` is an interactive tool for managing the drop-ins in `/etc/scanban.d/`. It must be run as root.
 
 ```
-sudo scanban-tui [-c /etc/scanban.toml] [-d /etc/scanban.d] [-s scanban]
+sudo scanban-tui [-c /etc/scanban.toml] [-d /etc/scanban.d] [-s scanban] [-u unbanlist.toml] [-S /var/run/scanban.state]
 ```
 
 It lists every drop-in file and the scans each one defines, and lets whole files be enabled or disabled. A disabled file is renamed to `name.toml.disabled`, so scanban skips it and its contents are left untouched. After each change the merged config is checked the same way `scanban -t` checks it, and any errors are shown. Press `r` to restart the service so the changes take effect; it won't restart while the config has errors.
 
-Keys: `↑`/`↓` or `j`/`k` move, `space` toggles, `e` enables, `d` disables, `r` restarts the service, `R` rereads the directory, `q` quits.
+It has four views, switched with `tab`/`shift+tab` or `1`-`4`: **Drop-ins** (the files), **Scans** (every scan in every drop-in, with matches and bans from the daemon's state file; toggle one scan on its own), **Bans** (currently banned IPs and when they expire; `forever` bans aren't listed) and **Sources** (matches and bans per watched log). The header shows IPs banned now, bans ever and bans this session, or "stats unavailable" if the state file (`-S`) is missing. The unban list is `-u`, defaulting to `daemon.unban_list`.
+
+Keys: `↑`/`↓` or `j`/`k` move, `space` toggles, `e` enables, `d` disables, `E` (or `enter` on the Scans view) edits a scan, `n` adds a scan to an existing or new drop-in file, `r` restarts the service, `R` rereads everything, `q` quits. In the scan form, `tab`/`shift+tab` move between fields, `ctrl+s` saves, `esc` cancels; `watch`, `action` and `ignore` are comma separated, `match` and `contains` are separated by `;;`.
 
 ## Configuration
 

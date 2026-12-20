@@ -32,11 +32,15 @@ type File struct {
 
 // Scan is a scan block as written in a drop-in, before compiling.
 type Scan struct {
-	Name    string
-	Desc    string
-	Preset  string
-	Watch   []string
-	Enabled bool // false when the block says enabled = false
+	Name, Desc, Preset string
+	Watch, Match       []string
+	Contains           []string
+	IPAfter            string
+	BanFor, Within     string // as written ("30m", "forever"); "" = unset
+	MaxHits            int    // 0 = unset
+	Action             []string
+	Ignore             []string
+	Enabled            bool // false when the block says enabled = false
 }
 
 // List returns every enabled and disabled drop-in in dir, sorted by name.
@@ -77,7 +81,11 @@ func List(dir string) ([]*File, error) {
 	return files, nil
 }
 
+// Reload re-parses the file from disk, refreshing Scans and Err.
+func (f *File) Reload() { f.load() }
+
 func (f *File) load() {
+	f.Scans, f.Err = nil, nil
 	cfg, err := config.LoadFile(f.Path)
 	if err != nil {
 		f.Err = err
@@ -85,11 +93,19 @@ func (f *File) load() {
 	}
 	for name, sc := range cfg.Scans {
 		f.Scans = append(f.Scans, Scan{
-			Name:    name,
-			Desc:    sc.Desc,
-			Preset:  sc.Preset,
-			Watch:   sc.Watch,
-			Enabled: sc.Enabled == nil || *sc.Enabled,
+			Name:     name,
+			Desc:     sc.Desc,
+			Preset:   sc.Preset,
+			Watch:    sc.Watch,
+			Match:    sc.Match,
+			Contains: sc.Contains,
+			IPAfter:  sc.IPAfter,
+			BanFor:   sc.BanFor.String(),
+			Within:   sc.Within.String(),
+			MaxHits:  sc.MaxHits,
+			Action:   []string(sc.Action),
+			Ignore:   sc.Ignore,
+			Enabled:  sc.Enabled == nil || *sc.Enabled,
 		})
 	}
 	sort.Slice(f.Scans, func(i, j int) bool { return f.Scans[i].Name < f.Scans[j].Name })

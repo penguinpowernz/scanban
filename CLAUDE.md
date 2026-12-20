@@ -61,6 +61,8 @@ Each handler receives a `scan.Context` (pkg/scan/ctx.go) which accumulates state
 - **Admin TUI** (cmd/scanban-tui/, pkg/dropin/): Bubble Tea app, refuses to run unless euid is 0
   - Disables a drop-in by renaming `foo.toml` to `foo.toml.disabled` (MergeDropin only reads `*.toml`)
   - Rechecks the merged config after each toggle with `dropin.Check`; `r` runs `systemctl restart`
+  - Views: Drop-ins, Scans (per-scan toggle via `SetScanEnabled`, stats from the state file), Bans (unban list grouped by IP), Sources; `n`/`E` open a form editor (`SaveScan`, `dropin.Create`)
+  - Pure logic (grouping, stat merging, form<->scan conversion) is in data.go; form.go has the tiny text input
   - Silences `log` output, since MergeDropin logs every file it merges
   - Dependencies are vendored; run `go mod vendor` after changing go.mod
 
