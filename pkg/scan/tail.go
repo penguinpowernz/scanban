@@ -42,19 +42,25 @@ func NewTailerFromFileConfig(path string) (tailer, error) {
 	return t, nil
 }
 
-// Tailer tails a file, it will also check if the file inode has changed which
-// indicates the underlying file was deleted or rotated without using copytrunc
+// Tailer tails a file. It detects rotation either by the file's inode changing
+// (the file was moved or deleted and recreated) or by the file shrinking below
+// the read position (logrotate's copytruncate, where the inode stays the same)
 type Tailer struct {
 	fn  string
 	ino uint64
 	f   *os.File
 	r   *bufio.Reader
+
+	// how often to check for rotation, and how long to wait at EOF before
+	// reading again; fields so tests can shorten them
+	rotateEvery time.Duration
+	pollEvery   time.Duration
 }
 
 // NewTailer returns a new tailer, with the option to specify if it should tail
 // the entire file or only the new lines that are added to the file
 func NewTailer(fn string, newLinesOnly bool) (*Tailer, error) {
-	t := &Tailer{fn: fn}
+	t := &Tailer{fn: fn, rotateEvery: 5 * time.Second, pollEvery: time.Second}
 	return t, t.open(newLinesOnly)
 }
 
@@ -91,6 +97,29 @@ func (t *Tailer) hasInodeChanged() bool {
 	return t.ino != uint64(fi.Sys().(*syscall.Stat_t).Ino)
 }
 
+// rewindIfTruncated seeks back to the start of the file if it is now smaller
+// than the read position, as happens when it is rotated with copytruncate.
+// The read position is the file offset less whatever the reader has buffered
+// but not yet handed out. It reports whether it rewound.
+func (t *Tailer) rewindIfTruncated() (bool, error) {
+	fi, err := t.f.Stat()
+	if err != nil {
+		return false, err
+	}
+	off, err := t.f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return false, err
+	}
+	if pos := off - int64(t.r.Buffered()); fi.Size() >= pos {
+		return false, nil
+	}
+	if _, err := t.f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	t.r.Reset(t.f)
+	return true, nil
+}
+
 // Tail reads new lines from the file and sends them to lines.
 // It checks for log rotation every 5 seconds via a ticker rather than
 // a tight spin, avoiding both the CPU-spin and the fd-leak on rotation.
@@ -101,7 +130,7 @@ func (t *Tailer) Tail(ctx context.Context, lines chan string) {
 		}
 	}()
 
-	rotateTicker := time.NewTicker(5 * time.Second)
+	rotateTicker := time.NewTicker(t.rotateEvery)
 	defer rotateTicker.Stop()
 
 	for {
@@ -133,8 +162,12 @@ func (t *Tailer) Tail(ctx context.Context, lines chan string) {
 					log.Printf("failed to reopen %s: %s", t.fn, err)
 					return
 				}
+			} else if rewound, err := t.rewindIfTruncated(); err != nil {
+				log.Printf("error checking %s for truncation: %s", t.fn, err)
+			} else if rewound {
+				log.Printf("%s was truncated, reading from the start", t.fn)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(t.pollEvery):
 			// brief sleep so we don't busy-poll on EOF
 		}
 	}
