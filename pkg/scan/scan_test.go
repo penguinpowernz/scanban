@@ -203,3 +203,10 @@ func TestBuildScannersEmpty(t *testing.T) {
 		t.Fatalf("got %d scanners, want 0", len(ss))
 	}
 }
+
+func TestBuildScannersEmptySourceSkipped(t *testing.T) {
+	got := BuildScanners([]string{""}, false, func(string) Handler { return nil })
+	if len(got) != 0 {
+		t.Fatalf("expected empty source to be skipped, got %d scanners", len(got))
+	}
+}

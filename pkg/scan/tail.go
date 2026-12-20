@@ -3,6 +3,7 @@ package scan
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"os"
@@ -37,7 +38,7 @@ func NewTailerFromFileConfig(path string) (tailer, error) {
 		}
 	default:
 		log.Printf("failed to open tail: no path or docker specified in config")
-		return nil, err
+		return nil, errors.New("no path or docker specified in config")
 	}
 
 	return t, nil
