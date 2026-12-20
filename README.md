@@ -12,12 +12,14 @@ assuming that if they are scanning for one exploit, they may scan for others.
 - **Easy configuration** - Simple TOML format with sensible defaults
 - **Regular expression based matching** - Flexible pattern matching for any log format
 - **Multiple log sources** - Tail files and Docker container logs simultaneously
+- **Handles log rotation** - Follows rotated files, including logrotate's `copytruncate`
+- **Built-in presets** - Protect sshd, nginx, Rails or iptables tripwires with two lines of config
 - **Time-based banning** - Automatically ban and unban IPs after a specified duration
 - **Customizable actions** - Execute any shell command for ban/unban operations
-- **Threshold support** - Require multiple offenses before banning
-- **Whitelisting** - Never ban specific IPs or subnets
+- **Threshold support** - Require several offenses within a time window before banning
+- **Ignore lists** - Never ban specific IPs or subnets (IPv4 and IPv6)
 - **Dry run mode** - Test your configuration without taking any action
-- **Drop-in configuration** - Modular config files in `/etc/scanban.d/`
+- **Drop-in configuration** - Modular config files in `/etc/scanban.d/`, managed with the `scanban-tui` admin tool
 - **Works great with ipset** - Efficient IP blocking for high-volume scenarios
 - **Security hardened** - Built-in protection against log injection attacks and rate limiting to prevent resource exhaustion
 
@@ -44,7 +46,7 @@ The dry run mode (`-n`) shows what would be banned without actually executing an
 
 If you installed scanban from the Debian package:
 
-1. **Configure scanban** - Edit `/etc/scanban.toml` to define your rules and actions (see Configuration section below)
+1. **Configure scanban** - Edit `/etc/scanban.toml` and the drop-ins in `/etc/scanban.d/` to choose your scans and actions (see Configuration section below)
 
 2. **Set secure permissions** - The config file contains shell commands that will be executed so ensure only root has access:
    ```bash
@@ -70,6 +72,12 @@ If you installed scanban from the Debian package:
 
 In daemon mode, scanban continuously tails the configured log files and takes action in real-time as malicious activity is detected.
 
+A few details of how it reads logs:
+
+- **Rotation:** a rotated file (new inode) is reopened, and a file truncated in place by logrotate's `copytruncate` is read again from the start.
+- **Long lines:** lines over 1 MiB are cut to 1 MiB and a warning is logged, so one huge line can't stop a scan or use unbounded memory.
+- **Slow actions:** ban commands run on a small pool of workers (up to 4 at once), so a slow firewall command or webhook doesn't pause reading of the other logs.
+
 ## Command Line Options
 
 ```
@@ -79,7 +87,7 @@ Usage of scanban:
   -c string
         config file (default "/etc/scanban.toml")
   -d string
-        drop-in directory (default "/etc/scanban.d")
+        drop-in directory (default from config, or /etc/scanban.d)
   -f string
         specific file to scan
   -n    dry run (show what would happen without taking action)
@@ -87,7 +95,7 @@ Usage of scanban:
         state file path for metrics (default "/var/run/scanban.state")
   -t    test complete merged config
   -u string
-        unbanlist file (default "/var/lib/scanban/unbanlist.toml")
+        unban list file (default from config, or /var/lib/scanban/unbanlist.toml)
   -v    verbose output
   -x    dump complete merged config
 ```
@@ -100,158 +108,193 @@ Usage of scanban:
 - **Scan from stdin**: `cat /var/log/auth.log | scanban -n -f -`
 - **Debug config**: `scanban -x` (dump merged configuration)
 
+### Admin TUI
+
+`scanban-tui` is an interactive tool for managing the drop-ins in `/etc/scanban.d/`. It must be run as root.
+
+```
+sudo scanban-tui [-c /etc/scanban.toml] [-d /etc/scanban.d] [-s scanban]
+```
+
+It lists every drop-in file and the scans each one defines, and lets whole files be enabled or disabled. A disabled file is renamed to `name.toml.disabled`, so scanban skips it and its contents are left untouched. After each change the merged config is checked the same way `scanban -t` checks it, and any errors are shown. Press `r` to restart the service so the changes take effect; it won't restart while the config has errors.
+
+Keys: `↑`/`↓` or `j`/`k` move, `space` toggles, `e` enables, `d` disables, `r` restarts the service, `R` rereads the directory, `q` quits.
+
 ## Configuration
 
-For more configuration examples and deployment strategies, see the [github wiki](https://github.com/penguinpowernz/scanban/wiki).
+The main config file is `/etc/scanban.toml`. Files ending in `.toml` in `/etc/scanban.d/` are merged into it in name order, so each scan can live in its own drop-in file.
 
-The main configuration file is located at `/etc/scanban.toml`. Additional configuration files can be placed in `/etc/scanban.d/` (must have `.toml` extension) for better organization - these will be automatically merged with the main config.
+**Security note:** config files contain shell commands that run as root. Keep them `chmod 600` and `chown root:root`.
 
-**Security Note:** Since config files contain shell commands that will be executed as root, keep strict permissions: `chmod 600` and `chown root:root` are recommended.
+Check a config with `scanban -t`, which lists every enabled scan with its settings resolved, or `scanban -x` to dump the complete merged config. Mistakes (unknown keys, bad regexes, missing actions, durations without a unit) are all reported together, with the name of the scan they're in.
 
-**Important:** TOML format requires escaping in regular expressions:
-- **Double-quoted strings**: Use double backslashes: `"\\d+"` instead of `"\d+"`
-- **Single-quoted strings**: Use single backslashes: `'\d+'` (no escaping needed for backslashes)
+A config has four parts:
 
-**Unbanning:** Automatic unbanning is essential to prevent memory exhaustion and iptables bloat. Attackers typically don't reuse the same IP for extended periods, so temporary bans (hours to days) are sufficient and more performant than permanent bans.
+| Section | What it's for |
+|---|---|
+| `[defaults]` | Settings every scan inherits |
+| `[actions.<name>]` | Ban/unban shell commands |
+| `[scans.<name>]` | What log to watch, what to look for, and what to do |
+| `[daemon]` | Runtime settings |
 
-### Configuration Reference
-
-| Key | Description | Example |
-|---|---|---|
-| `files` | List of log files or Docker containers to monitor | `files = ["/var/log/auth.log", "docker://nginx"]` |
-| `whitelist` | IP addresses or CIDR ranges to never ban | `whitelist = ["127.0.0.1", "192.168.1.0/24"]` |
-| `bantime` | Duration to ban IPs (in hours) | `bantime = 24` |
-| `threshold` | Number of offenses required before banning | `threshold = 3` |
-| `ip_regex` | Default regex pattern to extract IP addresses from log lines | `ip_regex = "(\\d+\\.\\d+\\.\\d+\\.\\d+)"` |
-| `action` | Default action name to execute when banning | `action = "ipsetblock"` |
-| `unban_action` | Default action name to execute when unbanning | `unban_action = "ipsetunblock"` |
-| `dry_run` | Enable dry run mode (no actions executed) | `dry_run = true` |
-| `verbose` | Enable verbose logging | `verbose = true` |
-| `do_bans` | Enable/disable ban execution | `do_bans = true` |
-| `do_unbans` | Enable/disable automatic unbanning | `do_unbans = true` |
-| `unban_list` | Path to store scheduled unbans | `unban_list = "/var/lib/scanban/unbanlist.toml"` |
-| `include` | Drop-in directory for additional configs | `include = "/etc/scanban.d"` |
-
-### Global Settings
-
-Global settings are defined at the top level of the config file and apply to all rules by default. Individual rules can override these settings.
+The smallest useful config is:
 
 ```toml
-# Operational settings
-dry_run = false
-verbose = false
-do_bans = true
-do_unbans = true
+[actions.ipset]
+setup = "ipset create -exist scanban hash:ip"
+ban   = "ipset add -exist scanban {ip}"
+unban = "ipset del -exist scanban {ip}"
 
-# Default ban parameters
-bantime = 24        # Ban for 24 hours
-threshold = 3       # Require 3 offenses before banning
-ip_regex = "(\\d+\\.\\d+\\.\\d+\\.\\d+)"
-action = "ipsetblock"
-unban_action = "ipsetunblock"
+[scans.sshd]
+preset = "sshd"
 ```
 
-### Files
-
-Specify which log sources to monitor. scanban supports both regular files and Docker container logs.
+### Defaults
 
 ```toml
-files = [
-  "/var/log/auth.log",
-  "/var/log/ufw.log",
-  "docker://nginx",        # Monitor Docker container logs
-  "docker://mysql"
-]
+[defaults]
+ban_for  = "24h"     # how long a ban lasts: "30m", "24h", "7d", "2w" or "forever"
+max_hits = 1         # hits needed to trigger a ban...
+within   = "10m"     # ...inside this window. Older hits are forgotten. "forever" keeps them
+action   = "ipset"   # an action name, or a list: ["ipset", "slack"]
+ignore   = ["127.0.0.1", "::1", "192.168.0.0/16"]   # IPs and CIDR ranges never banned
 ```
 
-Each line from these sources is tested against all configured rules. When a line matches a rule's pattern and an IP is extracted, the threshold counter for that IP is incremented.
+Everything here is optional. The built-in defaults are `ban_for = "24h"`, `max_hits = 1`, `within = "10m"` and `action = "ipset"`.
 
-### Whitelist
-
-Prevent specific IPs or entire networks from ever being banned, even if they match rules. Supports both individual IPs and CIDR notation.
-
-```toml
-whitelist = [
-  "127.0.0.1",           # Localhost
-  "192.168.1.0/24",      # Local network
-  "10.0.0.0/8"           # Private network
-]
-```
+Durations must have a unit, so `ban_for = 24` is an error rather than a guess.
 
 ### Actions
 
-Actions define named shell commands to execute when banning or unbanning an IP. These can be iptables/ipset commands, custom scripts, or any shell command.
+An action is a pair of commands: one to ban and one to unban. A scan names an action, and the unban runs automatically when `ban_for` runs out. Commands are run with `bash -c`.
 
 ```toml
-[actions]
-# iptables-based blocking (not recommended)
-blockit = "iptables -A INPUT -s $ip -j DROP && iptables -A OUTPUT -d $ip -j DROP"
-unblockit = "iptables -D INPUT -s $ip -j DROP && iptables -D OUTPUT -d $ip -j DROP"
+[actions.ipset]
+setup = "ipset create -exist scanban hash:ip"   # optional, runs once at startup
+ban   = "ipset add -exist scanban {ip}"
+unban = "ipset del -exist scanban {ip}"
 
-# ipset-based blocking (more efficient for many IPs)
-ipsetblock = "ipset add scanban $ip"
-ipsetunblock = "ipset del scanban $ip"
+[actions.iptables]
+ban   = "iptables -I INPUT -s {ip} -j DROP"
+unban = "iptables -D INPUT -s {ip} -j DROP"
 
-# Custom notification
-notify = "/usr/local/bin/alert-slack.sh"
+# no unban needed for a notification
+[actions.slack]
+ban = "/usr/local/bin/alert-slack.sh '{scan}: banned {ip} for {ban_for}'"
 ```
 
-**Variable Substitution:** Use `$ip` in commands, which will be replaced with the actual IP address. Commands are executed via `bash -c`.
+**Placeholders:**
 
-**Environment Variables:** All actions have access to these environment variables:
+| Placeholder | Replaced with |
+| --- | --- |
+| `{ip}` | The offending IP address (validated before use) |
+| `{scan}` | The name of the scan that matched |
+| `{ban_for}` | The ban duration, e.g. `24h` or `forever` |
+| `{source}` | The log file or `docker://` container the line came from |
+
+The log line isn't available as a placeholder, because it is written by the attacker and can't be quoted safely into a command. Use `$SB_LINE` instead.
+
+**Environment variables:**
 
 | Variable | Description |
 | --- | --- |
 | `SB_IP` | The offending IP address |
-| `SB_BANTIME` | Ban duration in hours |
-| `SB_FILENAME` | Log file or container where IP was detected |
-| `SB_LINE` | Complete log line that triggered the ban |
-| `SB_NAME` | Name of the action being executed |
-| `SB_UNBANACTION` | Name of the corresponding unban action |
+| `SB_SCAN` | Name of the scan that matched |
+| `SB_ACTION` | Name of the action being run |
+| `SB_BAN_FOR` | Ban duration, e.g. `24h` or `forever` |
+| `SB_FILENAME` | Log file or container where the IP was found |
+| `SB_LINE` | The log line that triggered the ban (control characters removed) |
 
-### Rules
+### Scans
 
-Rules define what patterns to match in log lines and how to handle them. Each rule is defined with `[[rules]]` and can match one or more patterns. When a pattern matches, scanban extracts the IP address and tracks violations.
+A scan brings together what to watch, what to look for, and what to do.
 
-**Rule Parameters:**
+| Key | Description | Example |
+|---|---|---|
+| `preset` | Start from a built-in scan (see below) | `preset = "sshd"` |
+| `watch` | Log files and Docker containers to watch | `watch = ["/var/log/auth.log", "docker://nginx"]` |
+| `match` | Regexes to look for. Write `<ip>` where the address appears | `match = ['Failed password for .* from <ip>']` |
+| `contains` | Plain text to look for, no regex needed | `contains = ["tripwire "]` |
+| `ip_after` | For lines without `<ip>`: take the IP after this text | `ip_after = "SRC="` |
+| `ban_for`, `max_hits`, `within`, `action` | Override the defaults | `ban_for = "7d"` |
+| `ignore` | More IPs never to ban, added to `defaults.ignore` | `ignore = ["10.0.0.0/8"]` |
+| `enabled` | Set to `false` to turn a scan off without deleting it | `enabled = false` |
+| `desc` | A description, shown by `scanban -t` | `desc = "Rails probes"` |
 
-| Key | Required | Description | Example |
-|---|---|---|---|
-| `pattern` | Yes* | Single regex pattern to match | `pattern = "Authentication failed"` |
-| `patterns` | Yes* | Multiple regex patterns (any can match) | `patterns = ["Invalid user", "Failed password"]` |
-| `ip_regex` | No | Custom regex to extract IP (uses global default if omitted) | `ip_regex = "SRC=(\\d+\\.\\d+\\.\\d+\\.\\d+)"` |
-| `action` | No | Override global ban action | `action = "blockit"` |
-| `unban_action` | No | Override global unban action | `unban_action = "unblockit"` |
-| `bantime` | No | Override global ban duration (hours) | `bantime = 48` |
-| `threshold` | No | Override global offense threshold | `threshold = 1` |
+A scan needs something to watch and something to look for, from its own settings or its preset.
 
-*Either `pattern` or `patterns` is required.
+**Finding the IP:** write `<ip>` in a `match` pattern where the address appears, and scanban captures it there (IPv4 or IPv6). Without `<ip>`, scanban uses the first valid IP in the line, or the first one after `ip_after` if it's set.
+
+**Regexes in TOML:** use single quotes (`'\d+'`) so backslashes don't need escaping. In double quotes they must be doubled (`"\\d+"`).
 
 **Examples:**
 
-Simple single-pattern rule:
 ```toml
-[[rules]]
-pattern = "Authentication failed"
+# a built-in preset, with one setting changed
+[scans.sshd]
+preset   = "sshd"
+max_hits = 5
+
+# a custom scan
+[scans.myapp]
+watch    = ["/var/log/myapp.log", "docker://myapp"]
+match    = ['login failed for user \S+ from <ip>']
+max_hits = 5
+within   = "1h"
+ban_for  = "7d"
+action   = ["ipset", "slack"]
+
+# plain text matching for iptables LOG rules
+[scans.tripwire]
+watch    = ["/var/log/kern.log"]
+contains = ["tripwire "]
+ip_after = "SRC="
+ban_for  = "forever"
 ```
 
-Catch multiple SSH brute force patterns:
+**Built-in presets:**
+
+| Preset | Watches | Looks for |
+|---|---|---|
+| `sshd` | `/var/log/auth.log` | Invalid users, failed passwords, and scanners (bans after 3 hits) |
+| `nginx-badbots` | `/var/log/nginx/access.log` | Requests for `.php`, `wp-admin`, `.env`, `.git` and other exploit paths |
+| `rails-probes` | `/var/log/rails/production.log` | Requests a Rails app should never serve |
+| `tripwire` | `/var/log/kern.log` | iptables LOG lines with the prefix `tripwire ` |
+
+A scan's own `watch`, `max_hits` and so on replace the preset's. Setting `match` or `contains` replaces the preset's patterns completely.
+
+When several scans watch the same log, it is only read once and each line goes to the first scan (by name) that matches.
+
+### Daemon
+
 ```toml
-[[rules]]
-patterns = [
-  "sshd.*Invalid user \\w+ from",
-  "sshd.*User \\w+ from .* not allowed because not listed in AllowUsers",
-  "sshd.*Did not receive identification string from"
-]
-threshold = 1    # Ban after just one offense
+[daemon]
+include    = "/etc/scanban.d"                    # drop-in directory
+unban_list = "/var/lib/scanban/unbanlist.toml"   # where scheduled unbans are kept
+dry_run    = false
+verbose    = false
+do_bans    = true    # false: match and log, but don't run ban actions
+do_unbans  = true    # false: never run scheduled unbans
 ```
 
-Custom IP extraction for firewall logs (when multiple IPs are in the line):
-```toml
-[[rules]]
-pattern = "IN=\\w+ .*DPT=138"
-ip_regex = " SRC=(\\d+\\.\\d+\\.\\d+\\.\\d+) "  # Extract source IP specifically
-```
+Drop-in files can add `[actions.*]` and `[scans.*]` blocks and extend `defaults.ignore`. A scan or action with the same name as an earlier one replaces it. To disable a whole drop-in, rename it to end in `.toml.disabled`, or use `scanban-tui`.
+
+### Upgrading from v3
+
+The v3 format (`[rules.*]`, `[[files]]`, `bantime`, `ip_regex`, `whitelist`) is no longer read. scanban refuses to start with a v3 config and says so. To convert one:
+
+| v3 | v4 |
+|---|---|
+| `[rules.x]` + `[[files]] rules = ["x"]` | one `[scans.x]` block with `watch = [...]` |
+| `patterns = [...]` + `ip_regex = 'from (\d+...)'` | `match = ['... from <ip>']` |
+| `bantime = 24` | `ban_for = "24h"` |
+| `threshold = 3` | `max_hits = 3` (plus `within`) |
+| `whitelist = [...]` | `[defaults] ignore = [...]` |
+| `[actions] ipsetblock = "..."` + `ipsetunblock = "..."` | `[actions.ipset] ban = "..."`, `unban = "..."` |
+| `$ip` | `{ip}` |
+| top-level `dry_run`, `include`, ... | `[daemon]` section |
+
+Scheduled unbans in an existing unban list still run.
 
 ## Example Output
 
@@ -259,79 +302,29 @@ When running in dry run mode, scanban shows what actions would be taken:
 
 ```
 $ scanban -n -f ./auth2.log -c ./scanban.toml
-2025/06/22 21:45:54 loading config
-2025/06/22 21:45:54 opening unban list
-2025/06/22 21:45:54 selecting scanner strategy
-2025/06/22 21:45:54 building line handlers
-2025/06/22 21:45:54 built 1 rules
-2025/06/22 21:45:54 built 5 actions
-2025/06/22 21:45:54 starting scanner loop
-2025/06/22 21:45:54 actioned=true filename=./auth2.log ip=216.144.248.30 action=ipsetblock release=2025-06-23T21:45
-2025/06/22 21:45:54 actioned=true filename=./auth2.log ip=80.94.95.15 action=ipsetblock release=2025-06-23T21:45
-2025/06/22 21:45:54 actioned=true filename=./auth2.log ip=115.247.46.121 action=ipsetblock release=2025-06-23T21:45
-2025/06/22 21:45:54 actioned=true filename=./auth2.log ip=216.144.248.25 action=ipsetblock release=2025-06-23T21:45
-2025/06/22 21:45:54 actioned=true filename=./auth2.log ip=69.162.124.227 action=ipsetblock release=2025-06-23T21:45
-2025/06/22 21:45:54 10 lines scanned in 0.00 seconds
-2025/06/22 21:45:54 9 actioned, 1 rejected
-2025/06/22 21:45:54 shutting down
+2026/12/11 14:56:43 loading config
+2026/12/11 14:56:43 opening unban list
+2026/12/11 14:56:43 selecting scanner strategy
+2026/12/11 14:56:43 building line handlers
+2026/12/11 14:56:43 starting scanner loop
+2026/12/11 14:56:43 actioned=true scan=sshd   source=./auth2.log  ip=216.144.248.30  actions=ipset  release=2026-12-12T14:56
+2026/12/11 14:56:43 actioned=true scan=sshd   source=./auth2.log  ip=80.94.95.15     actions=ipset  release=2026-12-12T14:56
+2026/12/11 14:56:43 10 lines scanned in 0.00 seconds
+2026/12/11 14:56:43 9 actioned, 1 rejected
+2026/12/11 14:56:43 shutting down
 ```
 
-Each ban action shows:
-- **actioned**: Whether the action was taken
-- **filename**: Source log file or container
-- **ip**: Banned IP address
-- **action**: Action executed
-- **release**: When the IP will be unbanned
+Each ban shows:
+- **actioned**: whether the actions ran
+- **scan**: the scan that matched
+- **source**: log file or container
+- **ip**: banned IP address
+- **actions**: actions run
+- **release**: when the IP will be unbanned, or `never`
 
 ## Complete Example Configuration
 
-```toml
-# /etc/scanban.toml
-
-# Global settings
-do_bans = true
-do_unbans = true
-bantime = 24
-threshold = 3
-ip_regex = "(\\d+\\.\\d+\\.\\d+\\.\\d+)"
-action = "ipsetblock"
-unban_action = "ipsetunblock"
-
-# Log sources
-files = [
-  "/var/log/auth.log",
-  "/var/log/ufw.log",
-  "docker://nginx"
-]
-
-# Never ban these
-whitelist = [
-  "127.0.0.1",
-  "192.168.1.0/24"
-]
-
-# Define actions
-[actions]
-ipsetblock = "ipset add scanban $ip"
-ipsetunblock = "ipset del scanban $ip"
-
-# SSH brute force detection
-[[rules]]
-patterns = [
-  "sshd.*Invalid user \\w+ from",
-  "sshd.*User \\w+ from .* not allowed because not listed in AllowUsers",
-  "sshd.*Did not receive identification string from"
-]
-ip_regex = "from (\\d+\\.\\d+\\.\\d+\\.\\d+)"
-threshold = 1
-
-# Exploit scanner detection (phpMyAdmin, WordPress)
-[[rules]]
-patterns = [
-  "wp-admin",
-  "phpMyAdmin"
-]
-```
+See [`usr/share/scanban/etc/scanban.toml`](usr/share/scanban/etc/scanban.toml) and the drop-ins next to it, or [`scanban.v4.example.toml`](scanban.v4.example.toml) for every option in one file.
 
 ## Security Features
 
@@ -391,17 +384,16 @@ scanban -s /tmp/scanban-metrics.yaml   # Custom location (useful for non-root)
 - Lines, matches, bans, and errors for each log file/container
 - Identify which logs are noisiest
 
-**Per-Rule Effectiveness:**
-- Matches and bans for each rule
-- Automatically labeled using rule descriptions or patterns
-- Tune your rules based on real data
+**Per-Scan Effectiveness:**
+- Matches and bans for each scan, by scan name (under the `rules` key)
+- Tune your scans based on real data
 
 **Action Execution:**
 - Count of each action type executed
 - Track notification delivery, firewall updates, etc.
 
 **Error Categorization:**
-- Whitelisted IPs
+- IPs on an ignore list (`whitelisted`)
 - Invalid IPs caught by sanitization
 - Rate limiting (cooldown vs. global)
 - Threshold not met
@@ -440,16 +432,16 @@ files:
     errors: 0
 
 rules:
-  ssh_bruteforce:
+  sshd:
     matches: 120
     bans: 102
-  wp_admin:
+  nginx-badbots:
     matches: 24
     bans: 24
 
 actions:
-  ipsetblock: 115
-  notify: 12
+  ipset: 115
+  slack: 12
 
 errors:
   whitelisted: 12
@@ -469,16 +461,6 @@ top_banned_ips:
   - ip: 10.0.0.50
     count: 3
 ```
-
-### Rule Labeling
-
-Rules are automatically labeled for metrics using the first available:
-1. **desc field** (if provided): `desc = "SSH Bruteforce"` → `ssh_bruteforce`
-2. **pattern field**: `pattern = "Failed password"` → `failed_password`
-3. **First pattern from patterns array**: `patterns = ["wp-admin"]` → `wp_admin`
-4. **Fallback**: `unnamed_rule`
-
-Labels are sanitized (lowercase, alphanumeric + underscores) for use as metric keys.
 
 ### Monitoring Integration
 
@@ -506,7 +488,7 @@ yq '.files."/var/log/auth.log"' /var/run/scanban.state
 
 Scanban was created as a modern alternative to fail2ban with these goals:
 
-- **Simpler configuration** - fail2ban's configuration can be verbose and complex
+- **Simpler configuration** - one block per thing you protect, built-in presets, and durations with units, instead of separate jail, filter and action files
 - **Single binary** - Easy deployment with no Python dependencies
 - **Performance** - Go's efficiency handles high-volume logs well
 - **Docker integration** - Native support for monitoring Docker container logs
@@ -519,7 +501,7 @@ Issues and pull requests welcome at https://github.com/penguinpowernz/scanban
 
 ## Future Roadmap
 
-- [ ] IPv6 support
+- [x] IPv6 support
 - [ ] TCP/Unix socket for external ban tools (BYO firewall integration)
 - [ ] No-op action for monitoring without banning
 - [ ] More comprehensive test coverage
@@ -529,3 +511,5 @@ Issues and pull requests welcome at https://github.com/penguinpowernz/scanban
 - [ ] properly handle reverse DNS/PTR records based IPs
 - [x] protect against log injection attacks
 - [x] rate limit action execution
+- [x] run ban actions without blocking log reading
+- [ ] count threshold windows by the log line's timestamp, not the time it's read

@@ -8,7 +8,7 @@ scanban is a fail2ban alternative written in Go. It scans system logs (files and
 
 ## Build and Development Commands
 
-- **Build**: `make build` or `go build -o usr/bin/scanban ./cmd/scanban`
+- **Build**: `make build` (builds `scanban` and `scanban-tui`) or `go build -o usr/bin/scanban ./cmd/scanban`
 - **Run tests**: `go test ./...`
 - **Run single test**: `go test -run TestName ./pkg/packagename`
 - **Package**: `make pkg` (uses `ian pkg` tool)
@@ -26,15 +26,15 @@ scanban is a fail2ban alternative written in Go. It scans system logs (files and
 
 ### Pipeline Architecture
 
-scanban uses a **handler chain pattern** where each log line flows through multiple handlers in sequence (see cmd/scanban/main.go:112-125):
+scanban uses a **handler chain pattern** where each log line flows through multiple handlers in sequence (see the loop at the end of cmd/scanban/main.go):
 
 1. `once.Handle()` - ensures each line is processed only once
 2. `eng.Handle()` - runs line through rule engine to match patterns
-3. `wl.Handle()` - filters out whitelisted IPs
-4. `thresholds.Handle()` - checks if IP has exceeded threshold
-5. `actor.Handle()` - executes ban actions
-6. `ublist.Handle()` - schedules unban actions
-7. `logger.Handle()` - logs the action taken
+   (it also rejects IPs on the scan's ignore list)
+3. `thresholds.Handle()` - checks if IP has hit the scan max_hits times within its window
+4. `actor.Handle()` - executes ban actions
+5. `ublist.Handle()` - schedules unban actions
+6. `logger.Handle()` - logs the action taken
 
 Each handler receives a `scan.Context` (pkg/scan/ctx.go) which accumulates state as it passes through the pipeline. Handlers check `c.OK()` and return early if previous handlers set an error.
 
@@ -46,36 +46,46 @@ Each handler receives a `scan.Context` (pkg/scan/ctx.go) which accumulates state
   - stdin (scan/stdin.go)
   - All scanners output to a unified channel of `scan.Context`
 
-- **Rule engine** (pkg/rules/): Pattern matching and IP extraction
-  - Each rule has regex patterns to match log lines
-  - IP extraction regex (configurable per rule)
-  - Sets Action, UnbanAction, BanTime, Threshold on matched contexts
+- **Rule engine** (pkg/rules/): one Rule per compiled scan
+  - Patterns may contain `<ip>`, expanded to a named capture group; `contains` strings are QuoteMeta'd
+  - Without `<ip>`, the first valid IP in the line (or after `ip_after`) is used
+  - Sets Scan, Actions, BanFor, Threshold, Within on matched contexts
 
-- **Threshold system** (pkg/threshold/): Tracks offenses per IP before triggering action
+- **Threshold system** (pkg/threshold/): Sliding time window of hits per (scan, IP), with eviction
 
-- **Actions** (pkg/actions/): Executes shell commands with variable substitution
-  - Commands run via `bash -c` with `$ip` variable replacement
-  - Environment variables provided: SB_IP, SB_BANTIME, SB_FILENAME, SB_LINE, SB_NAME, SB_UNBANACTION
+- **Actions** (pkg/actions/): Executes `[actions.*]` ban commands via `bash -c`
+  - Placeholders `{ip}`, `{scan}`, `{ban_for}`, `{source}` (never the log line)
+  - Environment variables: SB_IP, SB_SCAN, SB_ACTION, SB_BAN_FOR, SB_FILENAME, SB_LINE
+  - Cooldown and global rate limit apply once per ban, then all of the scan's actions run
 
-- **Unban system** (pkg/unban/): Maintains scheduled unban queue in TOML file
-  - Runs async loop checking for IPs to unban
-  - Executes unban actions at scheduled times
+- **Admin TUI** (cmd/scanban-tui/, pkg/dropin/): Bubble Tea app, refuses to run unless euid is 0
+  - Disables a drop-in by renaming `foo.toml` to `foo.toml.disabled` (MergeDropin only reads `*.toml`)
+  - Rechecks the merged config after each toggle with `dropin.Check`; `r` runs `systemctl restart`
+  - Silences `log` output, since MergeDropin logs every file it merges
+  - Dependencies are vendored; run `go mod vendor` after changing go.mod
+
+- **Unban system** (pkg/unban/): Scheduled unbans in a TOML file
+  - Entries store the action name and its unban command with `{ip}` still unexpanded
+  - Old v3 entries (command stored in `action`, `$ip` placeholder) still run
 
 ### Configuration
 
 - Main config: `/etc/scanban.toml` (or specify with `-c`)
-- Drop-in configs: `/etc/scanban.d/*.toml` (or specify with `-d`)
-- Unban list: `/var/lib/unscanban.toml` (or specify with `-u`)
+- Drop-in configs: `/etc/scanban.d/*.toml` (or `-d`, or `daemon.include`)
+- Unban list: `/var/lib/scanban/unbanlist.toml` (or `-u`, or `daemon.unban_list`)
+- Annotated example of every option: `scanban.v4.example.toml`
 
-Config structure (pkg/config/config.go):
-- Global settings: bantime, threshold, ip_regex, action, unban_action, do_bans, do_unbans
-- `[[rules]]` array: each rule can override global settings
-- `[actions]` map: named shell commands
-- Rules "compile" by inheriting unset fields from global config (config.go:157-176)
+Config structure (pkg/config/):
+- `[defaults]` (ban_for, max_hits, within, action, ignore), `[actions.<name>]` (ban, unban, setup), `[scans.<name>]`, `[daemon]`
+- Durations (`Duration` in types.go) must have a unit: "30m", "24h", "7d", "2w", "forever"
+- Built-in presets live in presets.go
+- `LoadFile` only decodes; call `MergeDropin` then `Compile`, which applies presets and defaults into `cfg.Compiled` and returns every error at once
+- Unknown keys are errors; v3 keys get a specific "old format" message
+- `cfg.Sources()` groups scans by watched source so each log is tailed once
 
 ### Important Patterns
 
-- **TOML requires double escaping** in regex: `"\\d+"` not `"\d+"`
-- Docker containers specified as: `"docker://container_name"` in files array
-- Whitelists support CIDR notation: `"192.168.1.0/24"`
+- **TOML requires double escaping** in double-quoted regex: `"\\d+"` not `"\d+"`; single quotes avoid it
+- Docker containers specified as: `"docker://container_name"` in a scan's `watch` list
+- Ignore lists support CIDR notation and IPv6: `"192.168.1.0/24"`
 - Context flows through handlers and accumulates state; handlers bail early if `!c.OK()`
