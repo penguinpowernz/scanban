@@ -1,2 +1,3 @@
 *.deb
 usr/bin/scanban
+usr/bin/scanban-tui
