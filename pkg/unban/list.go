@@ -198,3 +198,35 @@ func evidence(c *scan.Context) []string {
 	}
 	return out
 }
+
+// Release ends the bans on ip now: it runs each entry's unban command and
+// drops the entries that succeeded, then saves the list. It returns how many
+// entries were released and the first failure, if any.
+func (list *List) Release(ip string) (int, error) {
+	list.mu.Lock()
+	defer list.mu.Unlock()
+	var kept []UnbanEntry
+	var firstErr error
+	n := 0
+	for _, e := range list.Entries {
+		if e.IP != ip {
+			kept = append(kept, e)
+			continue
+		}
+		if list.execute(e) {
+			n++
+			continue
+		}
+		if firstErr == nil {
+			firstErr = fmt.Errorf("unban command for %s (%s) failed", e.IP, e.Action)
+		}
+		kept = append(kept, e)
+	}
+	list.Entries = kept
+	if n > 0 {
+		if err := list.saveUnlocked(); err != nil {
+			return n, err
+		}
+	}
+	return n, firstErr
+}

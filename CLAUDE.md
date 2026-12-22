@@ -63,7 +63,7 @@ Each handler receives a `scan.Context` (pkg/scan/ctx.go) which accumulates state
 - **Admin TUI** (cmd/scanban-tui/, pkg/dropin/): Bubble Tea app, refuses to run unless euid is 0
   - Disables a drop-in by renaming `foo.toml` to `foo.toml.disabled` (MergeDropin only reads `*.toml`)
   - Rechecks the merged config after each toggle with `dropin.Check`; `r` runs `systemctl restart`
-  - Views: Drop-ins, Scans (per-scan toggle via `SetScanEnabled`, stats from the state file), Bans (unban list grouped by IP), Sources; `n`/`E` open a form editor (`SaveScan`, `dropin.Create`)
+  - Views: Drop-ins, Scans (per-scan toggle via `SetScanEnabled`, stats from the state file), Bans (unban list grouped by IP), `u` ends the selected IP's ban now (`List.Release` runs its unban commands and drops the entries), Sources; `n`/`E` open a form editor (`SaveScan`, `dropin.Create`)
   - Pure logic (grouping, stat merging, form<->scan conversion) is in data.go; form.go has the tiny text input
   - Whitelist view (5) lists `[defaults] ignore` entries from the main config and drop-ins; `w` (also from Bans, prefilled with the selected IP) adds one, `x` removes one from `whitelist.toml`
   - `dropin.AddWhitelist` validates strictly (`NormalizeIgnore`), writes `whitelist.toml` atomically, rechecks the config and rolls back on a new error

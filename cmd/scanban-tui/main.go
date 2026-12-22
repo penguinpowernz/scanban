@@ -323,6 +323,10 @@ func (m *model) listKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.view == viewWhitelist {
 			m.removeWhitelist()
 		}
+	case "u":
+		if m.view == viewBans {
+			m.endBan()
+		}
 	case "E":
 		m.edit()
 	case "enter":
@@ -373,6 +377,28 @@ func (m *model) defaultTarget() int {
 		}
 	}
 	return len(m.files)
+}
+
+// endBan runs the unban commands for the selected IP now and drops its
+// entries from the unban list. A running daemon keeps its own copy of the
+// list, so it may rerun the (harmless) unban commands when they come due.
+func (m *model) endBan() {
+	if m.view != viewBans || m.unbanFile == "" || len(m.bans) == 0 {
+		return
+	}
+	ip := m.bans[m.cursor[viewBans]].IP
+	list, err := unban.NewList(m.unbanFile, true, nil)
+	if err != nil {
+		m.setStatus(err)
+		return
+	}
+	n, err := list.Release(ip)
+	m.refresh()
+	if err != nil {
+		m.setStatus(fmt.Errorf("%s: released %d, %w", ip, n, err))
+		return
+	}
+	m.setStatus(nil, "ended ban on %s (%d action(s))", ip, n)
 }
 
 func (m *model) edit() {
@@ -653,7 +679,7 @@ func (m *model) footer() string {
 	case m.view == viewWhitelist:
 		help = "tab views • ↑/↓ move • w add • x remove • " + restart
 	case m.view == viewBans:
-		help = "tab views • ↑/↓ move • w whitelist IP • n new scan • " + restart
+		help = "tab views • ↑/↓ move • u end ban • w whitelist IP • n new scan • " + restart
 	default:
 		help = "tab views • ↑/↓ move • n new scan • " + restart
 	}

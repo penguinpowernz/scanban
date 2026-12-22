@@ -284,3 +284,19 @@ func TestBanLines(t *testing.T) {
 	many := mergeLines(nil, []string{"1", "2", "3", "4", "5", "6", "7"})
 	assert.Equal(t, []string{"3", "4", "5", "6", "7"}, many)
 }
+
+func TestEndBan(t *testing.T) {
+	m, _ := testModel(t)
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	list := "[[entries]]\naction='a'\ncommand='true'\nip='1.2.3.4'\nafter=" + future +
+		"\n[[entries]]\naction='b'\ncommand='true'\nip='5.6.7.8'\nafter=" + future + "\n"
+	require.NoError(t, os.WriteFile(m.unbanFile, []byte(list), 0o600))
+	m.refresh()
+	require.Len(t, m.bans, 2)
+	press(m, "3")
+	ip := m.bans[m.cursor[viewBans]].IP
+	press(m, "u")
+	assert.False(t, m.failed, m.status)
+	require.Len(t, m.bans, 1)
+	assert.NotEqual(t, ip, m.bans[0].IP)
+}
