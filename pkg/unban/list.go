@@ -67,6 +67,7 @@ type UnbanEntry struct {
 	Command string    `toml:"command,omitempty"` // unban command, {ip} still to be replaced
 	IP      string    `toml:"ip"`
 	After   time.Time `toml:"after"`
+	Lines   []string  `toml:"lines,omitempty"` // log lines that caused the ban
 }
 
 func (entry *UnbanEntry) Cmd() *exec.Cmd {
@@ -118,6 +119,7 @@ func (list *List) Handle(c *scan.Context) {
 		return
 	}
 
+	lines := evidence(c)
 	var entries []UnbanEntry
 	after := c.ReleaseTime()
 	for _, name := range c.Actions {
@@ -130,6 +132,7 @@ func (list *List) Handle(c *scan.Context) {
 			Command: actions.Expand(def.Unban, "{ip}", c),
 			IP:      safeIP,
 			After:   after,
+			Lines:   lines,
 		})
 	}
 	if len(entries) == 0 {
@@ -171,4 +174,27 @@ func (list *List) saveUnlocked() error {
 
 	// protect it from external modification
 	return f.Chmod(fs.FileMode(0o600))
+}
+
+const (
+	maxLines   = 5
+	maxLineLen = 500
+)
+
+// evidence returns the sanitized, capped log lines behind the ban.
+func evidence(c *scan.Context) []string {
+	src := c.Evidence
+	if len(src) == 0 && c.Line != "" {
+		src = []string{c.Line}
+	}
+	if len(src) > maxLines {
+		src = src[len(src)-maxLines:]
+	}
+	var out []string
+	for _, l := range src {
+		if l = sanitize.Line(l, maxLineLen); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
 }

@@ -3,6 +3,7 @@ package unban
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,4 +68,34 @@ func TestV3Entries(t *testing.T) {
 	assert.NoError(t, e.Cmd().Run())
 	data, _ := os.ReadFile(out)
 	assert.Equal(t, "old 5.6.7.8\n", string(data))
+}
+
+func TestEvidenceStored(t *testing.T) {
+	fn := filepath.Join(t.TempDir(), "unbanlist.toml")
+	defs := map[string]*config.ActionConfig{"ipt": {Ban: "true", Unban: "true"}}
+	list, err := NewList(fn, true, defs)
+	assert.NoError(t, err)
+
+	var ev []string
+	for i := 0; i < 8; i++ {
+		ev = append(ev, "fail\x1b[2J "+strings.Repeat("x", 600))
+	}
+	list.Handle(&scan.Context{IP: "1.2.3.4", Actions: []string{"ipt"}, Actioned: true, BanFor: time.Hour, Evidence: ev})
+	list.Handle(&scan.Context{IP: "5.6.7.8", Actions: []string{"ipt"}, Actioned: true, BanFor: time.Hour, Line: "single line"})
+
+	list, err = NewList(fn, true, defs)
+	assert.NoError(t, err)
+	assert.Len(t, list.Entries[0].Lines, 5)
+	assert.NotContains(t, list.Entries[0].Lines[0], "\x1b")
+	assert.LessOrEqual(t, len(list.Entries[0].Lines[0]), 510)
+	assert.Equal(t, []string{"single line"}, list.Entries[1].Lines)
+}
+
+func TestOldEntriesWithoutLines(t *testing.T) {
+	fn := filepath.Join(t.TempDir(), "old.toml")
+	os.WriteFile(fn, []byte("[[Entries]]\naction = \"ipt\"\nip = \"1.2.3.4\"\nafter = 2030-01-01T00:00:00Z\n"), 0o600)
+	list, err := NewList(fn, true, nil)
+	assert.NoError(t, err)
+	assert.Len(t, list.Entries, 1)
+	assert.Empty(t, list.Entries[0].Lines)
 }

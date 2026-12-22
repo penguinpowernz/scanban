@@ -65,3 +65,17 @@ func TestSweep(t *testing.T) {
 	th.sweep(now, 10*time.Minute)
 	assert.Len(t, th.hits, 1)
 }
+
+func TestEvidence(t *testing.T) {
+	th := New()
+	for i, l := range []string{"one", "two", "three"} {
+		c := &scan.Context{IP: "1.1.1.1", Scan: "s", Threshold: 3, Line: l}
+		th.Handle(c)
+		if i < 2 {
+			assert.Empty(t, c.Evidence)
+		} else {
+			assert.Equal(t, []string{"one", "two", "three"}, c.Evidence)
+		}
+	}
+	assert.Empty(t, th.lines)
+}

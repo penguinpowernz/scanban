@@ -77,10 +77,11 @@ const (
 	viewScans
 	viewBans
 	viewSources
+	viewWhitelist
 	numViews
 )
 
-var viewNames = [numViews]string{"Drop-ins", "Scans", "Bans", "Sources"}
+var viewNames = [numViews]string{"Drop-ins", "Scans", "Bans", "Sources", "Whitelist"}
 
 const refreshEvery = 5 * time.Second
 
@@ -107,7 +108,9 @@ type model struct {
 	compiled int   // scans enabled in the merged config
 	checkErr error // from compiling the merged config
 
-	form *form // the scan editor, when open
+	form   *form // the scan editor, when open
+	wl     []dropin.WhitelistEntry
+	wlForm *wlForm // the whitelist prompt, when open
 
 	dirty      bool // config changed since start or the last restart
 	restarting bool
@@ -145,7 +148,7 @@ func (m *model) reload() {
 }
 
 func (m *model) clamp() {
-	n := [numViews]int{len(m.files), len(m.scans), len(m.bans), len(m.sources)}
+	n := [numViews]int{len(m.files), len(m.scans), len(m.bans), len(m.sources), len(m.wl)}
 	for i := range m.cursor {
 		m.cursor[i] = min(m.cursor[i], max(0, n[i]-1))
 	}
@@ -171,6 +174,7 @@ func (m *model) refresh() {
 			m.state = nil
 		}
 	}
+	m.wl, _ = dropin.ListWhitelist(m.cfgFile, m.dir)
 	m.sources = nil
 	if m.cfg != nil {
 		paths, by := m.cfg.Sources()
@@ -203,7 +207,7 @@ func tick() tea.Cmd {
 func (m *model) Init() tea.Cmd { return tick() }
 
 func (m *model) listLen() int {
-	return [numViews]int{len(m.files), len(m.scans), len(m.bans), len(m.sources)}[m.view]
+	return [numViews]int{len(m.files), len(m.scans), len(m.bans), len(m.sources), len(m.wl)}[m.view]
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -229,6 +233,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		if m.wlForm != nil {
+			m.wlFormKey(msg)
+			return m, nil
+		}
 		if m.form != nil {
 			m.formKey(msg)
 			return m, nil
@@ -289,7 +297,7 @@ func (m *model) listKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view = (m.view + 1) % numViews
 	case "shift+tab":
 		m.view = (m.view + numViews - 1) % numViews
-	case "1", "2", "3", "4":
+	case "1", "2", "3", "4", "5":
 		m.view = int(key[0] - '1')
 	case "up", "k":
 		if *cur > 0 {
@@ -309,6 +317,12 @@ func (m *model) listKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		*cur = max(0, m.listLen()-1)
 	case "n":
 		m.form = newForm(m.files, nil, m.defaultTarget())
+	case "w":
+		m.openWhitelist()
+	case "x":
+		if m.view == viewWhitelist {
+			m.removeWhitelist()
+		}
 	case "E":
 		m.edit()
 	case "enter":
@@ -469,6 +483,8 @@ func (m *model) View() string {
 	avail = max(avail, 3)
 
 	switch {
+	case m.wlForm != nil:
+		b.WriteString(m.wlForm.view(m.width))
 	case m.form != nil:
 		b.WriteString(m.form.view(m.width))
 	case m.view == viewDropins:
@@ -540,7 +556,14 @@ func (m *model) tableView(width, height int) string {
 		if len(rows) == 0 {
 			return dimStyle.Render("no IPs are currently banned\n\n") + m.foreverNote(width)
 		}
-		height--
+		height -= 1 + banDetailHeight
+	case viewWhitelist:
+		header = []string{"IP / CIDR", "FROM", "STATE"}
+		widths = []int{40, 24}
+		rows = wlRows(m.wl)
+		if len(rows) == 0 {
+			return dimStyle.Render("no whitelisted IPs; press w to add one")
+		}
 	case viewSources:
 		header = []string{"SOURCE", "MATCHES", "BANS", "SCANS"}
 		widths = []int{40, 8, 6}
@@ -558,6 +581,9 @@ func (m *model) tableView(width, height int) string {
 	out := renderTable(header, rows, widths, m.cursor[m.view], &m.offset[m.view], height-1, width)
 	if m.view == viewBans {
 		out += "\n" + m.foreverNote(width)
+		if m.cursor[viewBans] < len(m.bans) {
+			out += "\n" + banDetail(m.bans[m.cursor[viewBans]], width)
+		}
 	}
 	return out
 }
@@ -622,6 +648,12 @@ func (m *model) footer() string {
 		help = "tab views • ↑/↓ move • space toggle • e enable • d disable • n new scan • " + restart
 	case m.view == viewScans:
 		help = "tab views • ↑/↓ move • space toggle • e enable • d disable • E/enter edit • n new • " + restart
+	case m.wlForm != nil:
+		help = "enter save • esc cancel"
+	case m.view == viewWhitelist:
+		help = "tab views • ↑/↓ move • w add • x remove • " + restart
+	case m.view == viewBans:
+		help = "tab views • ↑/↓ move • w whitelist IP • n new scan • " + restart
 	default:
 		help = "tab views • ↑/↓ move • n new scan • " + restart
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/penguinpowernz/scanban/pkg/actions"
 	"github.com/penguinpowernz/scanban/pkg/config"
+	"github.com/penguinpowernz/scanban/pkg/firewall"
 	"github.com/penguinpowernz/scanban/pkg/logit"
 	"github.com/penguinpowernz/scanban/pkg/metrics"
 	"github.com/penguinpowernz/scanban/pkg/once"
@@ -36,6 +37,7 @@ var (
 	testCfg   bool
 	filename  string
 	stateFile string
+	showIPT   bool
 )
 
 func main() {
@@ -49,6 +51,7 @@ func main() {
 	flag.BoolVar(&dumpCfg, "x", false, "dump complete merged config")
 	flag.BoolVar(&testCfg, "t", false, "test complete merged config")
 	flag.StringVar(&stateFile, "s", "/var/run/scanban.state", "state file path for metrics")
+	flag.BoolVar(&showIPT, "iptables", false, "print the iptables rules the config needs, then exit")
 	flag.Parse()
 	scan.ScanAll = scanAll
 
@@ -72,6 +75,11 @@ func main() {
 
 	if testCfg {
 		printSummary(cfg)
+		return
+	}
+
+	if showIPT {
+		fmt.Println(strings.Join(firewall.IPTables(cfg), "\n"))
 		return
 	}
 

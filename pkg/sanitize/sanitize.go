@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -110,4 +111,24 @@ func ValidateRegex(pattern string) error {
 	// Test compilation
 	_, err := regexp.Compile(pattern)
 	return err
+}
+
+// Line makes a log line safe to store and display: control characters
+// (including escape sequences' ESC byte) become spaces, invalid UTF-8 is
+// dropped, and the result is truncated to max runes with an ellipsis.
+func Line(s string, max int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range strings.ToValidUTF8(s, "") {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || unicode.Is(unicode.Cf, r) || r == 0x2028 || r == 0x2029 {
+			r = ' '
+		}
+		if max > 0 && n >= max {
+			b.WriteString("...")
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
 }

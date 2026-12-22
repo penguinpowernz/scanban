@@ -27,7 +27,8 @@ type Context struct {
 	Matched        bool          `json:"matched"`
 	Match          string        `json:"match"`
 	Line           string        `json:"line"`
-	RuleName       string        `json:"rule_name"` // label for metrics; the scan name
+	Evidence       []string      `json:"evidence,omitempty"` // recent matching lines that led to the ban
+	RuleName       string        `json:"rule_name"`          // label for metrics; the scan name
 	Started        time.Time     `json:"started"`
 	DryRun         bool
 	err            error

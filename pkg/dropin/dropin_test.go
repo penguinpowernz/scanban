@@ -382,3 +382,90 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeIgnore(t *testing.T) {
+	for in, want := range map[string]string{
+		" 1.2.3.4 ":      "1.2.3.4",
+		"10.0.0.0/8":     "10.0.0.0/8",
+		"2001:DB8::1":    "2001:db8::1",
+		"fe80::/10":      "fe80::/10",
+		"::ffff:1.2.3.4": "1.2.3.4",
+	} {
+		got, err := NormalizeIgnore(in)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, got)
+	}
+	for _, bad := range []string{"", "  ", "abc", "1.2.3", "1.2.3.4/33", "10.0.0.1/8", "0.0.0.0/0", "::/0",
+		"fe80::1%eth0", `1.2.3.4"]`, "1.2.3.4\nx = 1", "1.2.3.4 5.6.7.8", "1.2.3.4'", "1.2.3.4,5.6.7.8"} {
+		_, err := NormalizeIgnore(bad)
+		assert.Error(t, err, "%q", bad)
+	}
+}
+
+func TestWhitelistAddRemove(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "scanban.toml")
+	require.NoError(t, os.WriteFile(cfg, []byte(mainCfg+"\n[defaults]\nignore = [\"9.9.9.9\"]\n"), 0644))
+	dir := filepath.Join(t.TempDir(), "d")
+
+	n, err := AddWhitelist(cfg, dir, "192.168.1.0/24")
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.1.0/24", n)
+	_, err = AddWhitelist(cfg, dir, "2001:db8::1")
+	require.NoError(t, err)
+	_, err = AddWhitelist(cfg, dir, "192.168.1.0/24")
+	assert.ErrorContains(t, err, "already")
+	_, err = AddWhitelist(cfg, dir, `1.1.1.1"]`)
+	assert.Error(t, err)
+
+	st, err := os.Stat(filepath.Join(dir, WhitelistFile))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0644), st.Mode().Perm())
+
+	c, err := Check(cfg, dir)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"9.9.9.9", "192.168.1.0/24", "2001:db8::1"}, c.Defaults.Ignore)
+
+	list, err := ListWhitelist(cfg, dir)
+	require.NoError(t, err)
+	assert.Len(t, list, 3)
+	assert.Equal(t, WhitelistEntry{"9.9.9.9", "main config", true}, list[0])
+	assert.Equal(t, WhitelistFile, list[1].Source)
+
+	require.NoError(t, RemoveWhitelist(cfg, dir, "2001:db8::1"))
+	assert.Error(t, RemoveWhitelist(cfg, dir, "2001:db8::1"))
+	list, _ = ListWhitelist(cfg, dir)
+	assert.Len(t, list, 2)
+}
+
+func TestWhitelistRefusals(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "scanban.toml")
+	require.NoError(t, os.WriteFile(cfg, []byte(mainCfg), 0644))
+	dir := t.TempDir()
+
+	// a whitelist file with scans in it is never rewritten
+	p := filepath.Join(dir, WhitelistFile)
+	require.NoError(t, os.WriteFile(p, []byte(sshCfg), 0644))
+	_, err := AddWhitelist(cfg, dir, "1.2.3.4")
+	assert.Error(t, err)
+	b, _ := os.ReadFile(p)
+	assert.Equal(t, sshCfg, string(b))
+
+	// a disabled whitelist file isn't silently shadowed
+	require.NoError(t, os.Remove(p))
+	require.NoError(t, os.WriteFile(p+DisabledSuffix, nil, 0644))
+	_, err = AddWhitelist(cfg, dir, "1.2.3.4")
+	assert.ErrorContains(t, err, "disabled")
+}
+
+func TestNormalizeIgnoreRejectsBroad(t *testing.T) {
+	for _, s := range []string{"0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/4", "::/0", "8000::/1"} {
+		if _, err := NormalizeIgnore(s); err == nil {
+			t.Errorf("%s should be rejected", s)
+		}
+	}
+	for _, s := range []string{"10.0.0.0/8", "2001:db8::/32", "1.2.3.4"} {
+		if _, err := NormalizeIgnore(s); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+}

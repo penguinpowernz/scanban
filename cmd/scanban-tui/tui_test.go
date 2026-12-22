@@ -155,7 +155,7 @@ func typeText(m *model, s string) {
 func TestSmokeViews(t *testing.T) {
 	m, _ := testModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	for v := 1; v <= 4; v++ {
+	for v := 1; v <= numViews; v++ {
 		press(m, string(rune('0'+v)))
 		out := m.View()
 		assert.Contains(t, out, viewNames[v-1])
@@ -168,7 +168,7 @@ func TestSmokeViews(t *testing.T) {
 	press(m, "3")
 	assert.Contains(t, m.View(), "forever")
 	m.Update(tickMsg(time.Now()))
-	press(m, "4", "tab")
+	press(m, "5", "tab")
 	assert.Equal(t, viewDropins, m.view)
 }
 
@@ -263,4 +263,24 @@ func TestInputEditing(t *testing.T) {
 	assert.Equal(t, "ab", in.String())
 	in.handle(tea.KeyMsg{Type: tea.KeySpace})
 	assert.Equal(t, "ab ", in.String())
+}
+
+func TestBanLines(t *testing.T) {
+	now := time.Now()
+	rows := groupBans([]unban.UnbanEntry{
+		{Action: "a", IP: "1.1.1.1", After: now, Lines: []string{"x", "y"}},
+		{Action: "b", IP: "1.1.1.1", After: now, Lines: []string{"y", "z"}},
+		{Action: "a", IP: "2.2.2.2", After: now.Add(time.Hour)},
+	})
+	require.Len(t, rows, 2)
+	assert.Equal(t, []string{"x", "y", "z"}, rows[0].Lines)
+
+	out := banDetail(banRow{IP: "1.1.1.1", Lines: []string{"bad \x1b[31mred\x07 line"}}, 80)
+	assert.NotContains(t, out, "\x07")
+	assert.NotContains(t, out, "\x1b[31m")
+	assert.Equal(t, banDetailHeight-1, strings.Count(out, "\n"))
+	assert.Contains(t, banDetail(rows[1], 80), "no log lines")
+
+	many := mergeLines(nil, []string{"1", "2", "3", "4", "5", "6", "7"})
+	assert.Equal(t, []string{"3", "4", "5", "6", "7"}, many)
 }

@@ -98,6 +98,8 @@ Usage of scanban:
         unban list file (default from config, or /var/lib/scanban/unbanlist.toml)
   -v    verbose output
   -x    dump complete merged config
+  -iptables
+        print the iptables rules the config needs, then exit
 ```
 
 **Common usage patterns:**
@@ -106,6 +108,7 @@ Usage of scanban:
 - **Test configuration**: `scanban -n -a -v` (dry run against all configured files)
 - **Scan specific file**: `scanban -n -f /var/log/auth.log`
 - **Scan from stdin**: `cat /var/log/auth.log | scanban -n -f -`
+- **Firewall rules**: `scanban --iptables` (prints the `scanban` chain, the INPUT jump, ignore-list RETURNs and a DROP per ipset; every rule is commented "scanban")
 - **Debug config**: `scanban -x` (dump merged configuration)
 
 ### Admin TUI

@@ -18,6 +18,7 @@ type banRow struct {
 	IP      string
 	Actions []string
 	Expires time.Time // when the last of its unbans is due
+	Lines   []string  // log lines that caused the ban
 }
 
 // groupBans folds unban entries into one row per IP, soonest expiry first.
@@ -42,6 +43,7 @@ func groupBans(entries []unban.UnbanEntry) []banRow {
 		if !dup {
 			r.Actions = append(r.Actions, name)
 		}
+		r.Lines = mergeLines(r.Lines, e.Lines)
 		if e.After.After(r.Expires) {
 			r.Expires = e.After
 		}

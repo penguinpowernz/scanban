@@ -1,6 +1,7 @@
 package sanitize
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -148,5 +149,20 @@ func BenchmarkEnvVar(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		EnvVar(input)
+	}
+}
+
+func TestLine(t *testing.T) {
+	if got := Line("a\x1b[31mb\x00c\nd", 100); got != "a [31mb c d" {
+		t.Errorf("got %q", got)
+	}
+	if got := Line("abcdef", 3); got != "abc..." {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestLineStripsBidi(t *testing.T) {
+	if got := Line("a‮b\x1b[31mc", 100); strings.ContainsAny(got, "‮\x1b") {
+		t.Errorf("not sanitized: %q", got)
 	}
 }
