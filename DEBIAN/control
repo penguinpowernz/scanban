@@ -1,12 +1,12 @@
 Package: scanban
-Version: 3.0.2
+Version: 3.1.0
 Section: misc
 Priority: optional
 Architecture: amd64
 Maintainer: Robert <robert@penguinpower.co.nz>
 Essential: no
 Homepage: https://github.com/penguinpower/scanban
-Installed-Size: 5021
+Installed-Size: 12407
 Description: Scan logs and ban abusive IPs
   A tool to scan logs and ban abusive IPs, similar to fail2ban
   but easier to configure.  There is not facility for time based
