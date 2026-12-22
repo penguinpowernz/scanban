@@ -1,7 +1,7 @@
 4bf2d4376d9b4682a688cbc6410b5e5a  lib/systemd/system/scanban.service
-9020cb6f2e8d70b11f57be6fc60397f3  usr/bin/scanban
-ecbfa2e8c1a3c006a47c8e21eddbde32  usr/bin/scanban-tui
-d07d2a8ffbbf4a974ef576ae9860a8ff  usr/share/doc/scanban/README.md
+8b0fd8d0421453b55125d2c867eede16  usr/bin/scanban
+0cdc3d8d918a3e5af7fbc9b1f60f0c43  usr/bin/scanban-tui
+1c5dc0fbeba30bad9f2f0d6804cd866d  usr/share/doc/scanban/README.md
 2e165879bc5aef2fcf8bfb54dbe7ee41  usr/share/scanban/etc/scanban.d/README
 72410e6b0d994d3d6349e323d67c44a4  usr/share/scanban/etc/scanban.d/nginx.toml
 2936662bbc25d98e30ac167e9b9fc9b5  usr/share/scanban/etc/scanban.d/rails.toml
